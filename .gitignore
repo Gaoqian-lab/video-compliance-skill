@@ -1,0 +1,11 @@
+node_modules/
+.env
+compliance.config.json
+output/
+.tmp-frames/
+rules/user/custom-rules.json
+rules/user/safe-phrases.tsv
+rules/user/safelist.txt
+*.log
+.DS_Store
+Thumbs.db

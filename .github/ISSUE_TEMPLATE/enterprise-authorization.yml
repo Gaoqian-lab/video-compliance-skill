@@ -1,0 +1,46 @@
+name: 企业/团队免费官方登记申请
+description: 公司或团队封装/集成 Video Compliance Guard 时，可免费参与官方登记计划，获取官方编号（VCG-AUTH-YYYY-NNN）与月度规则更新提醒
+title: "[企业官方登记] <请填写企业或团队名称>"
+labels: ["enterprise-registration"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢使用 **Video Compliance Guard**（MIT 开源协议）！参与企业/团队免费官方登记后，作者将为您发放官方登记编号（`VCG-AUTH-YYYY-NNN`），并同步月度规则库更新提醒。
+  - type: input
+    id: org
+    attributes:
+      label: 企业 / 团队名称
+      placeholder: 例如：XX 电商科技有限公司 / XX MCN 机构
+    validations:
+      required: true
+  - type: dropdown
+    id: usage
+    attributes:
+      label: 集成与使用方式
+      options:
+        - 企业内部审核系统 / 工作台集成
+        - 团队内部封装分发（WorkBuddy / DSH / 自研 Agent）
+        - 集成至对外软件或服务
+        - 其他（请在下方说明）
+    validations:
+      required: true
+  - type: textarea
+    id: attribution
+    attributes:
+      label: MIT 版权声明与署名展示位置
+      description: 请说明您保留 MIT 版权声明及标注原作者（Gaoqian-lab）的位置
+      placeholder: 例如：在内部工作台页脚与文档中保留 MIT 声明并标注原作者及官方仓库链接
+    validations:
+      required: true
+  - type: input
+    id: contact
+    attributes:
+      label: 联系人邮箱或微信（可选）
+      placeholder: name@company.com
+  - type: checkboxes
+    id: showcase
+    attributes:
+      label: 生态展示（可选）
+      options:
+        - label: 同意在项目 README 的「已登记合作企业/团队」名录中展示我司名称

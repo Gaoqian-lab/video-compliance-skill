@@ -1,0 +1,59 @@
+{
+  "schemaVersion": "1.0",
+  "id": "cn-douyin-ecommerce",
+  "region": "CN",
+  "platform": "douyin-ecommerce",
+  "name": "抖音电商 / 巨量千川通用投流补充规则",
+  "version": "2026.12.21",
+  "verifiedAt": "2026-12-21",
+  "staleAfterDays": 90,
+  "disclaimer": "本规则包基于抖音电商与巨量千川公开规则摘要整理，平台审核口径实时调整，仅作投前参考，实际以平台治理结果为准。",
+  "sources": [
+    {
+      "id": "P1",
+      "title": "抖音电商《发布不当信息：卖惨营销》实施细则",
+      "url": "https://school.jinritemai.com/doudian/web/article/113171",
+      "status": "summary"
+    },
+    {
+      "id": "P2",
+      "title": "抖音电商《创作者虚假宣传实施细则》",
+      "url": "https://school.jinritemai.com/doudian/web/article/102131",
+      "status": "summary"
+    },
+    {
+      "id": "P3",
+      "title": "抖音电商《创作者诱导第三方实施细则》",
+      "url": "https://school.jinritemai.com/doudian/web/article/102127",
+      "status": "summary"
+    },
+    {
+      "id": "P4",
+      "title": "抖音电商《违规营销：诱导互动实施细则》",
+      "url": "https://school.jinritemai.com/doudian/web/article/113831",
+      "status": "summary"
+    }
+  ],
+  "rules": [
+    {
+      "id": "P_DRAMA",
+      "name": "剧情营销 / 虚构让利冲突",
+      "channel": ["text", "asr"],
+      "severity": "gray",
+      "description": "以“老板不知道”“上错价格了”“砍价翻脸”“家庭冲突”等未标注演绎的剧情方式虚构让利",
+      "keywords": ["老板不知道", "上错价格", "标错价", "亏本卖", "偷偷改价", "砍价"],
+      "legalRef": "抖音电商内容创作规范 / 剧情营销治理细则",
+      "fixHint": "去除虚构冲突与“偷偷改价/老板不知道”剧本，如确为演绎须显著标注且不得虚构让利。"
+    },
+    {
+      "id": "P_INTERACT",
+      "name": "利益诱导互动",
+      "channel": ["text", "asr"],
+      "severity": "violation",
+      "description": "以低价、福利、抽奖、购买资格为条件强制诱导点赞、关注、评论",
+      "keywords": ["点赞过万就", "关注才给", "评论扣1就送", "不点赞不发货"],
+      "legalRef": "抖音电商《违规营销：诱导互动实施细则》",
+      "fixHint": "删除将点赞/关注/评论与购买资格或低价强绑定的诱导话术。"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "name": "video-compliance-skill",
+  "version": "0.1.0",
+  "description": "Multimodal e-commerce short-video compliance pre-audit Agent Skill & local interactive review station (8GB RAM friendly, blind two-pass anti-hallucination engine).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "video-compliance": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/guards.test.mjs",
+    "doctor": "node ./src/cli.mjs doctor",
+    "init": "node ./src/cli.mjs init"
+  },
+  "keywords": [
+    "ai-agent",
+    "agent-skill",
+    "video-compliance",
+    "ecommerce",
+    "short-video",
+    "workbuddy",
+    "dsh",
+    "claude-code",
+    "codex"
+  ]
+}

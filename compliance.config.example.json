@@ -1,0 +1,47 @@
+{
+  "mode": "lite",
+  "region": "cn-general",
+  "platform": "cn-douyin-ecommerce",
+  "outputDir": "./output",
+  "media": {
+    "frames": 6,
+    "frameWidth": 1280,
+    "visionFrameWidth": 720,
+    "silenceMeanDb": -55,
+    "silenceMaxDb": -50,
+    "finishedDirHint": "成品"
+  },
+  "providers": {
+    "llm": {
+      "type": "openai-compatible",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "model": "deepseek-chat"
+    },
+    "vision": {
+      "enabled": true,
+      "type": "openai-compatible",
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "apiKeyEnv": "DASHSCOPE_API_KEY",
+      "model": "qwen-vl-max-latest"
+    },
+    "asr": {
+      "type": "auto",
+      "whisperBin": "whisper-cli",
+      "whisperModelPath": "",
+      "apiBaseUrl": "https://api.siliconflow.cn/v1",
+      "apiKeyEnv": "SILICONFLOW_API_KEY",
+      "apiModel": "FunAudioLLM/SenseVoiceSmall",
+      "language": "zh"
+    },
+    "ollama": {
+      "baseUrl": "http://127.0.0.1:11434",
+      "textModel": "qwen2.5:14b",
+      "visionModel": "qwen2.5vl:7b"
+    }
+  },
+  "reviewServer": {
+    "host": "127.0.0.1",
+    "port": 8911
+  }
+}

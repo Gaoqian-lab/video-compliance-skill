@@ -1,0 +1,142 @@
+import fs from "node:fs";
+import path from "node:path";
+
+function esc(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function embedThumb(outputDir, thumbRel) {
+  if (!thumbRel) return "";
+  const full = path.join(outputDir, thumbRel);
+  if (!fs.existsSync(full)) return "";
+  try {
+    const b64 = fs.readFileSync(full).toString("base64");
+    return `data:image/jpeg;base64,${b64}`;
+  } catch {
+    return "";
+  }
+}
+
+export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) {
+  const now = new Date().toISOString().replace("T", " ").slice(0, 19);
+  const reportPath = path.join(outputDir, "compliance-report.html");
+
+  const cardsHtml = results
+    .map((r) => {
+      const cls = r.verdict === "violation" ? "v" : r.verdict === "pass" ? "p" : r.verdict === "gray" ? "g" : "e";
+      const label =
+        r.verdict === "violation"
+          ? "高风险违规"
+          : r.verdict === "pass"
+            ? "通过"
+            : r.verdict === "gray"
+              ? "灰色待复核"
+              : "处理出错";
+      const imgData = embedThumb(outputDir, r.thumbRel);
+      const tags = (r.rules || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+      const silentBadge = r.silentNote ? `<span class="tag silent">🔇 ${esc(r.silentNote)}</span>` : "";
+      const hasTranscript = Boolean(r.asrText || r.ocrText);
+      const legalText = Array.isArray(r.legalRefs) && r.legalRefs.length ? r.legalRefs.join("；") : "";
+
+      return `
+      <article class="card ${cls}" data-verdict="${esc(r.verdict)}" data-silent="${r.silentNote ? "1" : "0"}">
+        <div class="card-head">
+          <span class="badge ${cls}">${label}</span>
+          <strong class="fname" title="${esc(r.file)}">${esc(r.fileName)}</strong>
+          <div class="tags">${tags}${silentBadge}</div>
+        </div>
+        <div class="card-body">
+          ${imgData ? `<img class="thumb" src="${imgData}" alt="keyframe" />` : ""}
+          <div class="meta">
+            <p><strong>判定说明：</strong>${esc(r.evidence)}</p>
+            ${r.quote ? `<p class="quote"><strong>逐字引文：</strong>「${esc(r.quote)}」</p>` : ""}
+            ${legalText ? `<p><strong>参考依据：</strong>${esc(legalText)}</p>` : ""}
+            ${r.fixHint ? `<p class="fix"><strong>修改建议：</strong>${esc(r.fixHint)}</p>` : ""}
+            ${hasTranscript ? `<details><summary>展开口播与字幕原文</summary><pre>【口播】${esc(r.asrText || "无")}\n【字幕】${esc(r.ocrText || "无")}</pre></details>` : ""}
+            <p class="path">${r.samplingNote ? `${esc(r.samplingNote)} ｜ ` : ""}文件名：${esc(r.fileName)}</p>
+          </div>
+        </div>
+      </article>`;
+    })
+    .join("\n");
+
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>短视频合规预审报告 - ${esc(now)}</title>
+  <style>
+    :root { --bg:#f6f7f9; --card:#fff; --text:#1f2937; --muted:#6b7280; --p:#16a34a; --g:#d97706; --v:#dc2626; --e:#6b7280; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); line-height:1.6; }
+    .wrap { max-width:1100px; margin:0 auto; padding:24px 16px 60px; }
+    h1 { margin:0 0 8px; font-size:24px; }
+    .sub { color:var(--muted); font-size:13px; margin-bottom:16px; }
+    .disclaimer { background:#fffbeb; border:1px solid #fde68a; border-left:4px solid #f59e0b; padding:12px 16px; border-radius:8px; font-size:13px; color:#78350f; margin-bottom:20px; }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:12px; margin-bottom:18px; }
+    .kpi { background:var(--card); border-radius:10px; padding:14px 16px; box-shadow:0 1px 3px rgba(0,0,0,.06); cursor:pointer; border:2px solid transparent; }
+    .kpi.active { border-color:#2563eb; }
+    .kpi .num { font-size:28px; font-weight:700; }
+    .kpi .lab { font-size:13px; color:var(--muted); }
+    .kpi.p .num { color:var(--p); } .kpi.g .num { color:var(--g); } .kpi.v .num { color:var(--v); }
+    .card { background:var(--card); border-radius:10px; padding:16px; margin-bottom:12px; box-shadow:0 1px 3px rgba(0,0,0,.06); border-left:4px solid #d1d5db; }
+    .card.v { border-left-color:var(--v); } .card.g { border-left-color:var(--g); } .card.p { border-left-color:var(--p); }
+    .card-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; }
+    .badge { padding:2px 10px; border-radius:999px; font-size:12px; font-weight:600; color:#fff; }
+    .badge.v { background:var(--v); } .badge.g { background:var(--g); } .badge.p { background:var(--p); } .badge.e { background:var(--e); }
+    .fname { font-size:15px; }
+    .tags { display:flex; flex-wrap:wrap; gap:6px; margin-left:auto; }
+    .tag { background:#f3f4f6; color:#374151; font-size:12px; padding:2px 8px; border-radius:6px; }
+    .tag.silent { background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .card-body { display:flex; gap:14px; align-items:flex-start; }
+    .thumb { width:120px; height:160px; object-fit:cover; border-radius:8px; background:#111; flex-shrink:0; }
+    .meta { flex:1; font-size:14px; }
+    .meta p { margin:4px 0; }
+    .quote { background:#fef2f2; padding:6px 10px; border-radius:6px; color:#991b1b; }
+    .fix { background:#eff6ff; padding:6px 10px; border-radius:6px; color:#1e40af; }
+    .path { font-size:12px; color:var(--muted); word-break:break-all; }
+    details { margin-top:6px; font-size:12px; color:var(--muted); }
+    pre { white-space:pre-wrap; background:#f9fafb; padding:8px; border-radius:6px; border:1px solid #e5e7eb; color:#374151; }
+    @media (max-width:640px) { .card-body { flex-direction:column; } .thumb { width:100%; height:180px; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>短视频合规预审报告（只读静态版）</h1>
+    <div class="sub">
+      生成时间：${esc(now)} ｜ 规则包：${esc(bundle.packNames.join(" + "))} ｜ <strong>规则库核验更新时间：${esc(bundle.verifiedAt)}</strong>${bundle.isStale ? " ⚠️ 距今已超期，建议拉取最新规则库" : ""}
+    </div>
+    <div class="disclaimer">${esc(bundle.disclaimer)}</div>
+
+    <div class="kpis">
+      <div class="kpi active" onclick="filterCards('all', this)"><div class="num">${results.length}</div><div class="lab">全部素材</div></div>
+      <div class="kpi v" onclick="filterCards('violation', this)"><div class="num">${stats.violation}</div><div class="lab">🔴 高风险违规</div></div>
+      <div class="kpi g" onclick="filterCards('gray', this)"><div class="num">${stats.gray}</div><div class="lab">🟡 灰色待复核</div></div>
+      <div class="kpi p" onclick="filterCards('pass', this)"><div class="num">${stats.pass}</div><div class="lab">🟢 通过</div></div>
+      <div class="kpi" onclick="filterCards('silent', this)"><div class="num">${stats.silent}</div><div class="lab">🔇 无声成品提醒</div></div>
+    </div>
+
+    <section id="list">${cardsHtml || "<p>本次无新审核素材。</p>"}</section>
+  </div>
+  <script>
+    function filterCards(v, el) {
+      document.querySelectorAll('.kpi').forEach(k => k.classList.remove('active'));
+      if (el) el.classList.add('active');
+      document.querySelectorAll('.card').forEach(c => {
+        if (v === 'all') c.style.display = '';
+        else if (v === 'silent') c.style.display = c.dataset.silent === '1' ? '' : 'none';
+        else c.style.display = c.dataset.verdict === v ? '' : 'none';
+      });
+    }
+  </script>
+</body>
+</html>`;
+
+  fs.writeFileSync(reportPath, html, "utf8");
+  return reportPath;
+}

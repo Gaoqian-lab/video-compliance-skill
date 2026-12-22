@@ -91,19 +91,21 @@
 
 ## 🧪 已实测验证的模型清单
 
-* **✅ 云端模型实测验证（DeepSeek）**：本审核工具最早在 OpenClaw 中调用 **DeepSeek** 开发并逐条参与测试与复核，等同于已实测跑通 DeepSeek API 的合规判罚能力；逻辑上其他同等能力的多模态与文本大模型（如通义千问、Kimi、GLM、Claude、GPT、Gemini 等 OpenAI 兼容接口及 WorkBuddy 内置模型）均可直接使用。
-* **✅ 本地离线栈大批量实片验证（2,100+ 条真实素材）**：
+* **✅ 云端模型实测验证**：DeepSeek V4.1Flash
+* **✅ 本地离线栈大批量实片验证（2,100+ 条真实电商素材）**：
   * **文本盲审法官**：本地 Ollama `qwen4-35b-a3b`（踩坑提醒：**勿用视觉模型跑纯文本判罚**，部分 VL 模型收纯文本会返回空串）；
   * **视觉红线通道**：本地 Ollama `qwen3-vl:32b`；
   * **本地离线语音转写**：`whisper-cli`（`whisper.cpp`）+ **`ggml-medium.bin`**（中文推荐，比 `ggml-small.bin` 少大量同音错字）。
 
 ---
 
-## 📋 版本更新记录（V 0.2.1 相对初代 V 0.1.0）
-* **新增彻底零依赖方案**：首次运行发现缺少 `ffmpeg`/`ffprobe` 时，自动下载当前系统（macOS/Windows/Linux）单文件静态版到 `~/.video-compliance-guard/bin/`，新增 `setup-ffmpeg` 命令。
-* **新增 `native` 原生免配模式（默认）**：新增 `prepare` / `finalize` 流程，无需配置任何 API Key，直接调用 WorkBuddy/AI 客户端自带多模态模型并强制过 6 道代码级机械护栏。
-* **新增三档模式自由切换**：支持 `native` / `lite` / `strict` 自由切换（对话一句话切换 + 本地审片台右上角「⚙️ 切换审核模式」卡片点选 + 命令行 `mode` 命令）。
-* **文档与实测透明化**：将使用说明置顶醒目展示、免责声明独立成节；如实写明 macOS Apple Silicon 开发测试环境、2,100+ 条真实素材实测规模，以及 DeepSeek API 与本地 Ollama 实测模型清单。
+## 📋 相对初代 V 0.1.0 的核心更新
+
+1. **彻底零依赖安全补齐 `ffmpeg`**：首次运行缺 `ffmpeg` 自动按系统/架构下载锁定版单文件静态 `ffmpeg` 并做 SHA-256 校验（无第三方 npm 安装脚本，单文件 `ffmpeg` 即可独立完成探测与抽帧），新增 `setup-ffmpeg` 命令。
+2. **新增 `native` 原生免配模式（默认）**：新增 `prepare` / `finalize` 流程，强制清单严格绑定与通道完整性校验，无需配任何 API Key 即可调用 WorkBuddy 内置多模态模型并强制过 6 道机械护栏。
+3. **新增三档模式自由切换**：支持对话切换、本地审片台右上角可视化按钮切换（仅绑定 127.0.0.1 + 令牌与同源校验）与命令行 `mode` 切换。
+4. **文档与实测透明化**：明确标注 macOS Apple Silicon 开发测试环境、2,100+ 条实测规模及 DeepSeek / 本地 Ollama 实测模型清单。
+5. **完善使用说明**。
 
 ---
 

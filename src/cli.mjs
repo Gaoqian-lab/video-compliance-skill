@@ -61,7 +61,7 @@ function modeLabel(m) {
 
 function printHelp() {
   console.log(`
-Video Compliance Guard v0.2.3 (MIT 开源版) — 电商短视频多模态合规预审工具
+Video Compliance Guard v0.2.4 (MIT 开源版) — 电商短视频多模态合规预审工具
 
 用法:
   node src/cli.mjs init [--mode native|lite|strict] [--platform cn-douyin-ecommerce] [--force]
@@ -133,7 +133,7 @@ async function cmdDoctor(flags) {
   const hasTextOllama = ollama.models.some((m) => m.startsWith(config.providers.ollama.textModel));
   const hasVisOllama = ollama.models.some((m) => m.startsWith(config.providers.ollama.visionModel));
 
-  console.log("\n=== Video Compliance Guard v0.2.3 环境体检 ===");
+  console.log("\n=== Video Compliance Guard v0.2.4 环境体检 ===");
   console.log(`操作系统: ${os.platform()} (${os.arch()}) ｜ 本机内存: ${totalMemGb} GB`);
   console.log(`配置文件: ${configPath || "(默认配置)"} ｜ 当前模式: ${modeLabel(config.mode)}`);
   console.log(`ffmpeg / ffprobe: ${hasFfmpeg ? `✅ 可用 (来源: ${ff.ffmpegSource}/${ff.ffprobeSource})` : "⚠️ 尚未安装（首次运行 audit/prepare 或执行 setup-ffmpeg 将自动下载静态单文件版）"}`);

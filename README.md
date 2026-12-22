@@ -4,14 +4,22 @@
 > **专为 8GB 内存普通运营电脑优化 · 三档模式自由切换（支持免配 API Key）· 100% MIT 开源（含本地可视化交互审片台）**  
 > 兼容 **WorkBuddy (SkillHub) / GitHub / DSH / Claude Code / Codex / Antigravity / Cursor**
 
-📅 **当前内置规则库核验更新时间：`2026-12-21`**（规则库永久免费，每月采集更新一次）  
+📅 **当前内置规则库核验更新时间：`2026-12-21`**（规则库永久免费，不定期同步更新）  
 📖 [**【必看】保姆级使用说明与模式切换指南**](./docs/USER-GUIDE.md) ｜ [English README](./README_EN.md) ｜ [PRD 与架构设计](./docs/PRD-and-Architecture.md) ｜ [企业免费官方登记](./COMMERCIAL-AUTH.md)
 
 ---
 
-## 🚀 【醒目】使用说明 · 10 秒上手与三档模式自由切换
+## 🚀 【醒目】使用说明 · 彻底零依赖 10 秒上手与三档模式切换
 
-> **💡 小白默认零配置即可开用！** 安装后默认处于 **`native` 原生免配模式**——**无需配置任何 API Key**，在 WorkBuddy（或其他 AI 客户端）里选一个支持看图（多模态）的模型，直接把视频拖进对话框就能审核！
+> **💡 彻底零依赖 · 免装 ffmpeg · 免配 API Key！**  
+> 1. **抽帧工具与自动补齐**：本技能统一使用 **`ffmpeg` + `ffprobe`** 进行视频抽帧、音频提取与静音坏片检测。**首次运行若未检测到系统已装 `ffmpeg`，脚本将自动下载对应系统的单文件静态版到用户独立目录**（macOS/Linux：`~/.video-compliance-guard/bin/`，Windows：`%USERPROFILE%\.video-compliance-guard\bin\`），无需手动安装，用户几乎零感知！  
+> 2. **默认零 API Key**：安装后默认处于 **`native` 原生免配模式**——在 WorkBuddy 中选一个支持看图（多模态）的模型，直接把视频拖进对话框就能审核！
+
+### 各操作系统抽帧适配方案与开发测试环境
+* **macOS (Apple Silicon / Intel)**：优先复用系统 `ffmpeg` → 缺失时自动拉取静态单文件版到 `~/.video-compliance-guard/bin/`（亦可手动 `brew install ffmpeg`）。
+* **Windows (x64)**：优先复用系统 `ffmpeg.exe` → 缺失时自动拉取静态单文件版到 `%USERPROFILE%\.video-compliance-guard\bin\`（亦可手动 `winget install Gyan.FFmpeg`）。
+* **Linux (x64 / arm64)**：优先复用系统 `ffmpeg` → 缺失时自动拉取静态单文件版到 `~/.video-compliance-guard/bin/`（亦可手动 `apt/yum install ffmpeg`）。
+* **开发与实测系统声明**：本项目全部开发、自动化测试与 **2,100+ 条真实电商素材批量实测**均在 **macOS（Apple Silicon arm64，Mac Studio）+ Node.js + FFmpeg** 环境下完成；Windows 与 Linux 的路径处理、命令调用及静态 `ffmpeg` 自动补齐已按跨平台标准适配。
 
 ### 1. 三档模式自由切换（跨 macOS / Windows / Linux）
 
@@ -32,13 +40,15 @@
   ```
 
 ### 3. 快速安装与运行
-* **WorkBuddy / SkillHub**：搜索 `video-compliance-guard` 一键安装（或上传 `.zip` 技能包），确保电脑已装 `Node.js 18+` 与 `ffmpeg`，拖入视频直接开审。
+* **WorkBuddy / SkillHub**：搜索 `video-compliance-guard` 一键安装（或上传 `.zip` 技能包），只需本机有 `Node.js 18+`，**缺 `ffmpeg` 会首次自动静默下载静态单文件版**，无需配置任何 API Key，在 WorkBuddy 中选一个支持看图（多模态）的模型拖入视频直接开审！
 * **GitHub / 命令行**：
   ```bash
   git clone https://github.com/Gaoqian-lab/video-compliance-skill.git
   cd video-compliance-skill
   node src/cli.mjs init --mode native
   node src/cli.mjs doctor
+  # 如需提前手动触发静态版 ffmpeg 下载：
+  node src/cli.mjs setup-ffmpeg
   ```
 * **（仅 `lite` 批量模式需要）配置 `.env`**：
   ```bash
@@ -79,6 +89,14 @@
 
 ---
 
+## 📋 版本更新记录（V 0.2.1 相对初代 V 0.1.0）
+* **新增彻底零依赖方案**：首次运行发现缺少 `ffmpeg`/`ffprobe` 时，自动下载当前系统（macOS/Windows/Linux）单文件静态版到 `~/.video-compliance-guard/bin/`，新增 `setup-ffmpeg` 命令。
+* **新增 `native` 原生免配模式（默认）**：新增 `prepare` / `finalize` 流程，无需配置任何 API Key，直接调用 WorkBuddy/AI 客户端自带多模态模型并强制过 6 道代码级机械护栏。
+* **新增三档模式自由切换**：支持 `native` / `lite` / `strict` 自由切换（对话一句话切换 + 本地审片台右上角「⚙️ 切换审核模式」卡片点选 + 命令行 `mode` 命令）。
+* **文档与实测透明化**：将使用说明置顶醒目展示、免责声明独立成节；如实写明 macOS Apple Silicon 开发测试环境、2,100+ 条真实素材实测规模，以及 DeepSeek API 与本地 Ollama 实测模型清单。
+
+---
+
 ## ⚠️ 免责声明
 
 1. **评判依据与最终裁量**：本技能内置规则库基于公开的中国大陆相关法律法规（《中华人民共和国广告法》《反不正当竞争法》《互联网广告管理办法》《明码标价和禁止价格欺诈规定》《直播电商监督管理办法》等）与主流电商平台公开规则整理，输出结论**仅作为投前合规参考建议，不构成任何法律意见或平台过审保证**。具体实际判定请一律以**监管执法机构认定、各平台最新治理规则及社会公众舆论**为准。
@@ -90,5 +108,5 @@
 
 * **开源协议**：本项目核心引擎、规则库与交互审片台均采用标准 **MIT 协议** 开源，原作者：`Gaoqian-lab`。
 * **署名规范**：依据 MIT 协议，凡复制、引用或二次封装本项目脚本或技能包，须保留版权与许可声明，欢迎标注原作者署名与本仓库链接（详见 [NOTICE](./NOTICE)）。
-* **企业 / 团队免费官方登记认证**：公司、MCN、代运营团队如需将本工具封装进内部系统或产品，欢迎参与**免费官方登记计划**，1 分钟获取官方登记编号（`VCG-AUTH-YYYY-NNN`）与月度规则更新提醒：详见 [COMMERCIAL-AUTH.md](./COMMERCIAL-AUTH.md)。
+* **企业 / 团队免费官方登记认证**：公司、MCN、代运营团队如需将本工具封装进内部系统或产品，欢迎参与**免费官方登记计划**，1 分钟获取官方登记编号（`VCG-AUTH-YYYY-NNN`）与规则更新提醒：详见 [COMMERCIAL-AUTH.md](./COMMERCIAL-AUTH.md)。
 * **💼 企业 / 团队定制部署咨询（收费服务）**：如需 **企业 NAS 24 小时定时自动巡检、多店铺协同工作流、飞书/钉钉群自动告警、私有化部署与团队培训**，欢迎通过 GitHub Issue 或联系作者咨询报价。

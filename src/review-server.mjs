@@ -157,10 +157,10 @@ const REVIEW_PAGE_HTML = `<!doctype html>
     .modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.65); display:none; align-items:center; justify-content:center; z-index:99; padding:16px; }
     .modal-mask.open { display:flex; }
     .modal-box { background:#1e293b; border:1px solid #475569; border-radius:14px; max-width:680px; width:100%; padding:20px; display:flex; flex-direction:column; gap:12px; }
-    .mode-card { border:2px solid #334155; border-radius:10px; padding:12px 14px; cursor:pointer; background:#0f172a; }
+    .mode-card { border:2px solid #334155; border-radius:10px; padding:12px 14px; cursor:pointer; background:#0f172a; text-align:left; color:#f8fafc; width:100%; }
     .mode-card.active { border-color:#3b82f6; background:#172554; }
-    .mode-card h3 { margin:0 0 4px; font-size:15px; }
-    .mode-card p { margin:0; font-size:12px; color:#cbd5e1; line-height:1.5; }
+    .mode-card .mc-title { display:block; margin:0 0 4px; font-size:15px; font-weight:700; }
+    .mode-card .mc-desc { display:block; margin:0; font-size:12px; color:#cbd5e1; line-height:1.5; }
   </style>
 </head>
 <body>
@@ -318,10 +318,14 @@ const REVIEW_PAGE_HTML = `<!doctype html>
     }
 
     async function loadModePanel() {
-      const res = await fetch('/api/mode', { headers: authHeaders() });
-      if (!res.ok) return;
-      const info = await res.json();
       const list = document.getElementById('modeList');
+      const st = document.getElementById('modeStatus');
+      const res = await fetch('/api/mode', { headers: authHeaders() });
+      if (!res.ok) {
+        st.textContent = '❌ 无法加载模式配置（HTTP ' + res.status + '），请检查鉴权链接。';
+        return;
+      }
+      const info = await res.json();
       list.replaceChildren();
       const defs = [
         { id: 'native', title: '🟢 原生免配模式 (native · 推荐小白)', desc: '零 API Key 配置，直接用 WorkBuddy/AI 自带模型审核（消耗客户端积分），8GB 电脑开箱即用。', ready: info.readiness.native },
@@ -329,9 +333,10 @@ const REVIEW_PAGE_HTML = `<!doctype html>
         { id: 'strict', title: '🔴 本地离线严苛模式 (strict · 零费用不出内网)', desc: '使用本机 Ollama + whisper-cli 100% 离线审核（建议 ≥16GB 内存）。', ready: info.readiness.strict },
       ];
       for (const d of defs) {
-        const card = el('div', 'mode-card' + (info.mode === d.id ? ' active' : ''));
-        card.appendChild(el('h3', '', d.title + (info.mode === d.id ? '  [当前已选]' : '')));
-        card.appendChild(el('p', '', d.desc + ' ｜ 环境状态：' + d.ready));
+        const card = el('button', 'mode-card' + (info.mode === d.id ? ' active' : ''));
+        card.type = 'button';
+        card.appendChild(el('span', 'mc-title', d.title + (info.mode === d.id ? '  [当前已选]' : '')));
+        card.appendChild(el('span', 'mc-desc', d.desc + ' ｜ 环境状态：' + d.ready));
         card.addEventListener('click', async () => {
           const r = await fetch('/api/mode', {
             method: 'POST',
@@ -339,7 +344,7 @@ const REVIEW_PAGE_HTML = `<!doctype html>
             body: JSON.stringify({ mode: d.id })
           });
           const out = await r.json();
-          document.getElementById('modeStatus').textContent = r.ok ? ('✅ 已切换默认模式为 ' + out.mode) : (out.error || '切换失败');
+          st.textContent = r.ok ? ('✅ 已切换默认模式为 ' + out.mode) : (out.error || '切换失败');
           await loadModePanel();
         });
         list.appendChild(card);
@@ -385,10 +390,22 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
     return h === `127.0.0.1:${actualPort}` || h === `localhost:${actualPort}`;
   }
 
-  function isAuthorized(req, url) {
-    const provided = String(req.headers["x-vcg-token"] || url.searchParams.get("token") || "");
-    if (!provided || provided.length !== token.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(token));
+  function isAuthorized(req, url, { headerOnly = false } = {}) {
+    const provided = headerOnly
+      ? String(req.headers["x-vcg-token"] || "")
+      : String(req.headers["x-vcg-token"] || url.searchParams.get("token") || "");
+    if (!provided) return false;
+    const a = Buffer.from(provided, "utf8");
+    const b = Buffer.from(token, "utf8");
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  function isSameOriginPost(req, actualPort) {
+    const origin = String(req.headers.origin || "").toLowerCase();
+    const expectedHost = String(req.headers.host || "").toLowerCase();
+    if (!origin) return true; // non-browser CLI/test with header token
+    return origin === `http://${expectedHost}` && (expectedHost === `127.0.0.1:${actualPort}` || expectedHost === `localhost:${actualPort}`);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -412,35 +429,43 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
       return;
     }
 
-    if (!isAuthorized(req, url)) {
+    const isWrite = req.method === "POST";
+    if (!isAuthorized(req, url, { headerOnly: isWrite })) {
       return sendJson(res, 401, { error: "未授权：请通过终端输出的完整带 token 链接访问" });
     }
 
     if (req.method === "GET" && url.pathname === "/api/queue") {
-      return sendJson(res, 200, loadQueue());
+      try {
+        return sendJson(res, 200, loadQueue());
+      } catch (e) {
+        return sendJson(res, 500, { error: String(e.message || e) });
+      }
     }
 
     if (req.method === "GET" && url.pathname === "/api/mode") {
-      const { config } = loadConfig(configPath);
-      const hasFfmpeg = checkFfmpeg();
-      const llmOk = Boolean(resolveApiKey(config.providers.llm));
-      const visOk = Boolean(resolveApiKey(config.providers.vision));
-      const asrOk = hasLocalWhisper(config.providers.asr) || Boolean(resolveApiKey({ apiKeyEnv: config.providers.asr.apiKeyEnv, apiKey: config.providers.asr.apiKey }));
-      const ollama = await checkOllamaReachable(config.providers.ollama.baseUrl);
-      const whisperOk = hasLocalWhisper(config.providers.asr);
-      return sendJson(res, 200, {
-        mode: config.mode,
-        readiness: {
-          native: hasFfmpeg ? "✅ 随时可用" : "❌ 需先安装 ffmpeg",
-          lite: hasFfmpeg && llmOk && visOk && asrOk ? "✅ 已配置就绪" : "⚠️ 需在 .env 配置 API Key",
-          strict: hasFfmpeg && ollama.ok && whisperOk ? "✅ 本地离线就绪" : "⚠️ 需启动 Ollama 并配置 whisper-cli",
-        },
-      });
+      try {
+        const { config } = loadConfig(configPath);
+        const hasFfmpeg = checkFfmpeg();
+        const llmOk = Boolean(resolveApiKey(config.providers.llm));
+        const visOk = Boolean(resolveApiKey(config.providers.vision));
+        const asrOk = hasLocalWhisper(config.providers.asr) || Boolean(resolveApiKey({ apiKeyEnv: config.providers.asr.apiKeyEnv, apiKey: config.providers.asr.apiKey }));
+        const ollama = await checkOllamaReachable(config.providers.ollama.baseUrl);
+        const whisperOk = hasLocalWhisper(config.providers.asr);
+        return sendJson(res, 200, {
+          mode: config.mode,
+          readiness: {
+            native: hasFfmpeg ? "✅ 随时可用" : "⚠️ 首次运行自动补齐静态 ffmpeg",
+            lite: hasFfmpeg && llmOk && visOk && asrOk ? "✅ 已配置就绪" : "⚠️ 需在 .env 配置 API Key",
+            strict: hasFfmpeg && ollama.ok && whisperOk ? "✅ 本地离线就绪" : "⚠️ 需启动 Ollama 并配置 whisper-cli",
+          },
+        });
+      } catch (e) {
+        return sendJson(res, 500, { error: String(e.message || e) });
+      }
     }
 
     if (req.method === "POST" && url.pathname === "/api/mode") {
-      const origin = String(req.headers.origin || "").toLowerCase();
-      if (origin && origin !== `http://127.0.0.1:${actualPort}` && origin !== `http://localhost:${actualPort}`) {
+      if (!isSameOriginPost(req, actualPort)) {
         return sendJson(res, 403, { error: "Forbidden origin" });
       }
       try {

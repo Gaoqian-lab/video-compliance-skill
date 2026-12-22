@@ -1,6 +1,6 @@
 # 【保姆级】使用说明与三档模式切换指南（8GB 电脑通用）
 
-> 📅 **当前规则库核验更新时间**：`2026-12-21`（规则库永久免费，每月同步更新）  
+> 📅 **当前规则库核验更新时间**：`2026-12-21`（规则库永久免费，不定期同步更新）  
 > 🧪 **实战沉淀**：经过 **2,100+ 条真实电商素材实测打磨，近 4,000 次审核与人工复核迭代**  
 > 💡 **一句话上手**：安装后默认即为 **`native` 原生免配模式**——**不用配任何 API Key**，在 WorkBuddy 中选一个支持看图（多模态）的模型，拖视频进对话框 10 秒直接开审！（完整免责声明见文末第八节）
 
@@ -45,26 +45,21 @@
 
 ---
 
-## 二、 准备基础环境（只需 2 个免费软件）
+## 二、 抽帧工具、三系统方案与开发测试环境
 
-### 1. 安装 Node.js（18 及以上版本）
-* **Windows / macOS**：前往官网 [nodejs.org](https://nodejs.org/) 下载 **LTS 长期支持版**，一路点击「下一步」安装完成。
-* 验证：打开终端（Windows 打开 PowerShell / 命令提示符，macOS 打开「终端」），输入：
-  ```bash
-  node -v
-  ```
-  看到 `v18.x`、`v20.x` 或 `v22.x` 即成功。
+### 1. 使用什么工具抽帧？
+本技能统一使用 **`ffmpeg` + `ffprobe`** 完成视频时长读取、关键帧抽取（默认 6 帧，OCR 帧 `1280px` 轻度锐化，视觉红线帧 `720px`）、16kHz 单声道音频提取与静音坏片电平检测。
 
-### 2. 安装 ffmpeg（用于视频抽帧与静音检测）
-* **macOS**（终端执行）：
-  ```bash
-  brew install ffmpeg
-  ```
-* **Windows**（PowerShell 执行）：
-  ```powershell
-  winget install Gyan.FFmpeg
-  ```
-  安装后重开一个终端窗口，输入 `ffmpeg -version` 有输出即成功。
+### 2. 彻底零依赖 · 不同操作系统方案
+你**不需要提前手动折腾安装 `ffmpeg`**！只需电脑装有 **Node.js 18+**（[nodejs.org](https://nodejs.org/) 下载 LTS 版一路下一步即可）：
+* **macOS (Apple Silicon / Intel)**：优先复用系统已装 `ffmpeg`；未安装时首次运行自动下载静态单文件版到 `~/.video-compliance-guard/bin/`（也支持手动 `brew install ffmpeg`）。
+* **Windows (x64)**：优先复用系统 `ffmpeg.exe`；未安装时首次运行自动下载静态单文件版到 `%USERPROFILE%\.video-compliance-guard\bin\`（也支持手动 `winget install Gyan.FFmpeg`）。
+* **Linux (x64 / arm64)**：优先复用系统 `ffmpeg`；未安装时首次运行自动下载静态单文件版到 `~/.video-compliance-guard/bin/`（也支持手动 `apt/yum install ffmpeg`）。
+* 也可随时手动执行 `node src/cli.mjs setup-ffmpeg` 提前完成静态版补齐。
+
+### 3. 开发与测试系统声明
+* 本项目全部开发、15+ 项自动化回归测试以及 **2,100+ 条真实电商素材批量实测（近 4,000 次审核与人工复核迭代）**均在 **macOS（Apple Silicon arm64，Mac Studio）+ Node.js + FFmpeg** 环境下完成；
+* Windows 与 Linux 的路径兼容、子进程调用及静态 `ffmpeg` 自动下载均已按跨平台标准实现与适配。
 
 ---
 
@@ -179,7 +174,7 @@ node src/cli.mjs isolate --output "./output" --apply
 3. **会扫描我电脑上的其他文件夹吗？**  
    绝对不会。工具仅读取你明确传入的单个文件或单个文件夹，且默认只读不删改原文件。
 4. **如何更新最新规则库？**  
-   我们每月采集核验后更新到 GitHub 仓库，只需在仓库目录执行 `git pull` 即可免费同步最新规则库（你的个人白名单在 `~/.video-compliance-guard/`，不会被覆盖）。
+   我们会不定期采集核验并更新到 GitHub 仓库，只需在仓库目录执行 `git pull` 即可免费同步最新规则库（你的个人白名单在 `~/.video-compliance-guard/`，不会被覆盖）。
 
 ---
 

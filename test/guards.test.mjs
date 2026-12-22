@@ -11,6 +11,7 @@ import {
 } from "../src/guards.mjs";
 import { isolateSingleFile, runBatchIsolation } from "../src/isolate.mjs";
 import { assertSafePackId, loadRulesBundle, parseEnvValue, DEFAULT_CONFIG } from "../src/config.mjs";
+import { getManagedBinDir, getPinnedAssetInfo, resolveFfmpegBins } from "../src/ffmpeg-bootstrap.mjs";
 import { finalizeNativeBatch } from "../src/native.mjs";
 import { transcribeAudio } from "../src/providers/index.mjs";
 import { startReviewServer } from "../src/review-server.mjs";
@@ -180,81 +181,108 @@ test("Strict mode never falls back to cloud ASR even when API key is present", a
   }
 });
 
-test("review server enforces session token, loopback, CSP, and confirmed isolation", async () => {
+test("review server enforces session token, loopback, CSP, POST mode persistence, and malformed token safety", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vc-rev-"));
-  const { server, token } = startReviewServer({ outputDir: tmp, port: 0 });
+  const cfgFile = path.join(tmp, "compliance.config.json");
+  const { server, token } = startReviewServer({ outputDir: tmp, port: 0, configPath: cfgFile });
   try {
     await new Promise((r) => server.once("listening", r));
     const port = server.address().port;
     const base = `http://127.0.0.1:${port}`;
 
-    // Unauthorized request rejected
-    const r401 = await fetch(`${base}/api/queue`);
-    assert.equal(r401.status, 401);
+    // Unauthorized and malformed multi-byte token rejected cleanly without crashing
+    assert.equal((await fetch(`${base}/api/queue`)).status, 401);
+    assert.equal((await fetch(`${base}/api/queue?token=${encodeURIComponent("中文异常令牌".repeat(4))}`)).status, 401);
 
-    // Authorized request succeeds
-    const r200 = await fetch(`${base}/api/queue`, { headers: { "x-vcg-token": token } });
-    assert.equal(r200.status, 200);
-
-    // HTML includes strict CSP
+    // Authorized GET succeeds
+    assert.equal((await fetch(`${base}/api/queue`, { headers: { "x-vcg-token": token } })).status, 200);
     const rHtml = await fetch(`${base}/?token=${token}`);
     assert.ok(rHtml.headers.get("content-security-policy")?.includes("frame-ancestors 'none'"));
 
-    // Mode API requires token and switches mode cleanly
-    const cfgFile = path.join(tmp, "compliance.config.json");
-    const rMode401 = await fetch(`${base}/api/mode`);
-    assert.equal(rMode401.status, 401);
-    const rModeGet = await fetch(`${base}/api/mode`, { headers: { "x-vcg-token": token } });
-    assert.equal(rModeGet.status, 200);
-    const modeData = await rModeGet.json();
-    assert.ok(["native", "lite", "strict"].includes(modeData.mode));
-    assert.ok(modeData.readiness && typeof modeData.readiness.native === "string");
-    void cfgFile;
+    // Mode GET & POST persistence + reject URL-only token on POST
+    assert.equal((await fetch(`${base}/api/mode`)).status, 401);
+    const rPostNoHeader = await fetch(`${base}/api/mode?token=${token}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "lite" }),
+    });
+    assert.equal(rPostNoHeader.status, 401);
+
+    const rPostOk = await fetch(`${base}/api/mode`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vcg-token": token, origin: base },
+      body: JSON.stringify({ mode: "lite" }),
+    });
+    assert.equal(rPostOk.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(cfgFile, "utf8")).mode, "lite");
   } finally {
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("native finalizeNativeBatch applies mechanical guards and builds HTML report + ledger", () => {
+test("native finalizeNativeBatch enforces manifest binding, channel completeness, and mechanical guards", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vc-native-"));
   try {
     const bundle = loadRulesBundle(DEFAULT_CONFIG);
+    const f1 = path.join(tmp, "sample1.mp4");
+    const f2 = path.join(tmp, "sample2.mp4");
+    const f3 = path.join(tmp, "sample3.mp4");
+
+    // Reject missing manifest
+    assert.throws(() => finalizeNativeBatch({ items: [{ id: "n1" }] }, DEFAULT_CONFIG, bundle, { outputDir: tmp }), /未找到预处理清单/);
+
+    // Write prepared manifest
+    fs.writeFileSync(
+      path.join(tmp, "native-prepare.json"),
+      JSON.stringify({
+        mode: "native",
+        batchId: "batch_test_1",
+        items: [
+          { id: "n1", file: f1, frameStatus: "ok", frames: ["f0.jpg"], asrStatus: "completed", asrText: "这款纸巾特别好用", silentNote: "" },
+          { id: "n2", file: f2, frameStatus: "ok", frames: ["f0.jpg"], asrStatus: "confirmed_empty", asrText: "", silentNote: "成品无声音: 无音轨" },
+          { id: "n3", file: f3, frameStatus: "ok", frames: ["f0.jpg"], asrStatus: "probe_failed", asrText: "", silentNote: "" },
+        ],
+      }),
+      "utf8"
+    );
+
+    // Reject ID/path mismatch
+    assert.throws(
+      () => finalizeNativeBatch({ batchId: "batch_test_1", items: [{ id: "n1", file: f2 }] }, DEFAULT_CONFIG, bundle, { outputDir: tmp }),
+      /指向不同素材/
+    );
+
     const res = finalizeNativeBatch(
       {
+        batchId: "batch_test_1",
         items: [
-          {
-            file: path.join(tmp, "sample1.mp4"),
-            ocrText: "原生木浆柔软舒适",
-            asrText: "这款纸巾特别好用",
-            verdict: "violation",
-            rules: ["R2"],
-            quote: "强效杀菌99%", // hallucinated quote -> must downgrade to gray!
-            evidence: "宣称杀菌",
-          },
-          {
-            file: path.join(tmp, "sample2.mp4"),
-            ocrText: "全网第一好用",
-            asrText: "",
-            verdict: "violation",
-            rules: ["R3"],
-            quote: "全网第一好用",
-            evidence: "极限词",
-            silentNote: "成品无声音: 无音轨",
-          },
+          { id: "n1", ocrStatus: "completed", ocrText: "原生木浆柔软舒适", asrStatus: "completed", asrText: "这款纸巾特别好用", verdict: "violation", rules: ["R2"], quote: "强效杀菌99%", evidence: "宣称杀菌" },
+          { id: "n2", ocrStatus: "completed", ocrText: "全网第一好用", asrStatus: "confirmed_empty", asrText: "", verdict: "violation", rules: ["R3"], quote: "全网第一好用", evidence: "极限词" },
+          { id: "n3", ocrStatus: "confirmed_empty", ocrText: "", verdict: "pass", rules: ["NO_SUBTITLE"], evidence: "无字幕" },
         ],
       },
       DEFAULT_CONFIG,
       bundle,
       { outputDir: tmp }
     );
-    assert.equal(res.stats.gray, 1);
+    assert.equal(res.stats.gray, 2); // n1 hallucinated quote + n3 incomplete ASR channel must NOT pass!
     assert.equal(res.stats.violation, 1);
     assert.equal(res.stats.silent, 1);
+    assert.ok(res.results[2].rules.includes("CHANNEL_INCOMPLETE"));
     assert.equal(fs.existsSync(res.htmlPath), true);
     assert.equal(fs.existsSync(res.ledgerPath), true);
-    assert.ok(fs.readFileSync(res.htmlPath, "utf8").includes("成品无声音"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("ffmpeg bootstrap supports all 5 pinned OS/arch targets and rejects unsupported ones", () => {
+  for (const [osName, arch] of [["darwin", "arm64"], ["darwin", "x64"], ["win32", "x64"], ["linux", "x64"], ["linux", "arm64"]]) {
+    const a = getPinnedAssetInfo(osName, arch);
+    assert.ok(a && a.binaryUrl.includes("b6.0") && a.sha256Url.endsWith(".sha256"));
+  }
+  assert.equal(getPinnedAssetInfo("freebsd", "riscv64"), null);
+  const info = resolveFfmpegBins();
+  assert.equal(info.managedBinDir, getManagedBinDir());
 });

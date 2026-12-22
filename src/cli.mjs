@@ -6,6 +6,7 @@ import {
   appendSafePhrase,
   appendSafelist,
   loadConfig,
+  loadDotEnv,
   loadRulesBundle,
   PKG_ROOT,
   saveModeToConfig,
@@ -13,14 +14,15 @@ import {
   VALID_MODES,
 } from "./config.mjs";
 import { estimateAuditPlan, loadAlreadyJudged, runBatchAudit } from "./engine.mjs";
+import { ensureFfmpeg, resolveFfmpegBins } from "./ffmpeg-bootstrap.mjs";
 import { runBatchIsolation } from "./isolate.mjs";
-import { checkFfmpeg, collectVideoFiles } from "./media.mjs";
+import { collectVideoFiles } from "./media.mjs";
 import { finalizeNativeBatch, prepareNativeBatch } from "./native.mjs";
 import { checkOllamaReachable, hasLocalWhisper, resolveApiKey } from "./providers/index.mjs";
 import { generateStaticHtmlReport } from "./report-html.mjs";
 import { startReviewServer } from "./review-server.mjs";
 
-const BOOLEAN_FLAGS = new Set(["apply", "force", "with-vision", "mark-silent", "ignore-safelist"]);
+const BOOLEAN_FLAGS = new Set(["apply", "force", "with-vision", "mark-silent", "ignore-safelist", "no-auto-ffmpeg"]);
 
 function parseArgs(argv) {
   const cmd = argv[0] || "help";
@@ -59,10 +61,11 @@ function modeLabel(m) {
 
 function printHelp() {
   console.log(`
-Video Compliance Guard v0.2.0 (MIT 开源版) — 电商短视频多模态合规预审工具
+Video Compliance Guard v0.2.1 (MIT 开源版) — 电商短视频多模态合规预审工具
 
 用法:
   node src/cli.mjs init [--mode native|lite|strict] [--platform cn-douyin-ecommerce] [--force]
+  node src/cli.mjs setup-ffmpeg
   node src/cli.mjs mode [native|lite|strict]
   node src/cli.mjs doctor
   node src/cli.mjs prepare <视频文件或目录...> [--output <目录>] [--mark-silent]
@@ -73,10 +76,8 @@ Video Compliance Guard v0.2.0 (MIT 开源版) — 电商短视频多模态合规
   node src/cli.mjs allow-phrase "<安全话术>" [--note "<备注>"]
   node src/cli.mjs allow-file "<视频绝对路径>"
 
-三档模式说明:
-  - native (默认): 零 API Key，由 WorkBuddy/Agent 内置模型看帧盲审，本地执行 prepare + finalize 过 6 道机械护栏并出报告。
-  - lite: 自配云端 OpenAI 兼容 API（如 DeepSeek / 通义千问），适合 20 条以上全自动批量审核。
-  - strict: 100% 本地离线（Ollama + whisper-cli），零 API 费用、数据不出内网。
+说明:
+  - 首次运行若未检测到本机 ffmpeg/ffprobe，将自动下载当前系统单文件静态版到 ~/.video-compliance-guard/bin/（彻底零依赖）。
 `);
 }
 
@@ -122,7 +123,8 @@ async function cmdDoctor(flags) {
   const { config, configPath } = loadConfig(flags.config);
   const bundle = loadRulesBundle(config);
   const totalMemGb = (os.totalmem() / 1024 ** 3).toFixed(1);
-  const hasFfmpeg = checkFfmpeg();
+  const ff = resolveFfmpegBins();
+  const hasFfmpeg = ff.ready;
   const llmKeyOk = Boolean(resolveApiKey(config.providers.llm));
   const visKeyOk = Boolean(resolveApiKey(config.providers.vision));
   const asrKeyOk = Boolean(resolveApiKey({ apiKeyEnv: config.providers.asr.apiKeyEnv, apiKey: config.providers.asr.apiKey }));
@@ -131,10 +133,10 @@ async function cmdDoctor(flags) {
   const hasTextOllama = ollama.models.some((m) => m.startsWith(config.providers.ollama.textModel));
   const hasVisOllama = ollama.models.some((m) => m.startsWith(config.providers.ollama.visionModel));
 
-  console.log("\n=== Video Compliance Guard v0.2.0 环境体检 ===");
+  console.log("\n=== Video Compliance Guard v0.2.1 环境体检 ===");
   console.log(`操作系统: ${os.platform()} (${os.arch()}) ｜ 本机内存: ${totalMemGb} GB`);
   console.log(`配置文件: ${configPath || "(默认配置)"} ｜ 当前模式: ${modeLabel(config.mode)}`);
-  console.log(`ffmpeg / ffprobe: ${hasFfmpeg ? "✅ 可用" : "❌ 未安装（请先安装 ffmpeg）"}`);
+  console.log(`ffmpeg / ffprobe: ${hasFfmpeg ? `✅ 可用 (来源: ${ff.ffmpegSource}/${ff.ffprobeSource})` : "⚠️ 尚未安装（首次运行 audit/prepare 或执行 setup-ffmpeg 将自动下载静态单文件版）"}`);
   console.log("\n--- 三档模式就绪状态 ---");
   console.log(`1. native (原生免配模式 · 推荐): ${hasFfmpeg ? "✅ 随时可用（无需任何 API Key，消耗当前客户端积分）" : "❌ 需先安装 ffmpeg"}`);
   console.log(`2. lite   (自配云端 API 批量):   文本=${llmKeyOk ? "✅" : "⚠️缺Key"} ｜ 视觉OCR=${visKeyOk ? "✅" : "⚠️缺Key"} ｜ 口播ASR=${localWhisperOk || asrKeyOk ? "✅" : "⚠️缺Key"}`);
@@ -152,8 +154,9 @@ async function cmdPrepare(positional, flags) {
     console.error("请指定视频文件或目录，例如: node src/cli.mjs prepare ./待审视频");
     process.exit(1);
   }
-  if (!checkFfmpeg()) {
-    console.error("❌ 未检测到 ffmpeg / ffprobe，请先安装 ffmpeg 后重试。");
+  const ff = await ensureFfmpeg({ autoInstall: !flags["no-auto-ffmpeg"] });
+  if (!ff.ready) {
+    console.error("❌ 未检测到 ffmpeg / ffprobe，请运行 setup-ffmpeg 或手动安装 ffmpeg 后重试。");
     process.exit(1);
   }
   const { config } = loadConfig(flags.config);
@@ -196,8 +199,9 @@ async function cmdAudit(positional, flags) {
     console.error("请指定要审核的视频文件或目录，例如: node src/cli.mjs audit ./待审视频");
     process.exit(1);
   }
-  if (!checkFfmpeg()) {
-    console.error("❌ 未检测到 ffmpeg / ffprobe，请先安装 ffmpeg 后重试。");
+  const ff = await ensureFfmpeg({ autoInstall: !flags["no-auto-ffmpeg"] });
+  if (!ff.ready) {
+    console.error("❌ 未检测到 ffmpeg / ffprobe，请运行 setup-ffmpeg 或手动安装 ffmpeg 后重试。");
     process.exit(1);
   }
 
@@ -288,6 +292,12 @@ async function cmdIsolate(flags) {
 async function main() {
   const { cmd, flags, positional } = parseArgs(process.argv.slice(2));
   if (cmd === "init") return cmdInit(flags);
+  if (cmd === "setup-ffmpeg") {
+    loadDotEnv();
+    const ff = await ensureFfmpeg({ autoInstall: true });
+    console.log(`ffmpeg: ${ff.ffmpeg} (${ff.ffmpegSource})\nffprobe: ${ff.ffprobe || "(未单独安装，自动复用单文件 ffmpeg 探测)"} (${ff.ffprobeSource})`);
+    return;
+  }
   if (cmd === "mode") return cmdMode(positional, flags);
   if (cmd === "doctor") return cmdDoctor(flags);
   if (cmd === "prepare") return cmdPrepare(positional, flags);

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ensureLedgerHeader, verdictToZh } from "./engine.mjs";
@@ -12,9 +13,7 @@ function sanitizeTsvCell(v) {
 
 /**
  * Phase 1 of Native Mode (Zero API Key):
- * Extracts keyframes + detects silent finished clips + optional local whisper-cli ASR,
- * saving frames into outputDir/native-frames/ so the host Agent (WorkBuddy / Claude / Codex / DSH)
- * can read frames directly using its built-in multimodal model.
+ * Extracts keyframes + detects silent finished clips + optional local whisper-cli ASR.
  */
 export async function prepareNativeBatch(files, config, bundle, options = {}) {
   const outputDir = path.resolve(options.outputDir || config.outputDir || "./output");
@@ -23,6 +22,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
   fs.mkdirSync(framesRoot, { recursive: true });
   fs.mkdirSync(thumbsDir, { recursive: true });
 
+  const batchId = `batch_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
   const localWhisperReady = hasLocalWhisper(config.providers?.asr);
   const items = [];
 
@@ -37,10 +37,12 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
         file: absPath,
         fileName: path.basename(absPath),
         safelisted: true,
+        frameStatus: "skipped_safelist",
         frames: [],
         thumbRel: "",
         audioStatus: "skipped_safelist",
         silentNote: "",
+        asrStatus: "skipped_safelist",
         asrText: "",
         duration: 0,
       });
@@ -62,6 +64,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
       sharpen: true,
       prefix: "f_",
     });
+    const frameStatus = frames.length > 0 ? "ok" : "failed";
 
     let thumbRel = "";
     if (frames.length > 0) {
@@ -71,17 +74,28 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
       thumbRel = `thumbs/${thumbName}`;
     }
 
+    // P0-1 Fix: Preserve audio probe failures instead of collapsing into confirmed_empty
     let asrText = "";
-    let asrStatus = audioInfo.noAudio || (audioInfo.meanDb ?? -99) < (config.media.silenceMeanDb ?? -55) ? "confirmed_empty" : "pending_agent";
-    if (asrStatus === "pending_agent" && localWhisperReady) {
+    let asrStatus = "failed";
+    if (audioInfo.status !== "ok") {
+      asrStatus = "probe_failed";
+    } else if (audioInfo.noAudio || (typeof audioInfo.meanDb === "number" && audioInfo.meanDb < (config.media.silenceMeanDb ?? -55))) {
+      asrStatus = "confirmed_empty";
+    } else if (localWhisperReady) {
       const wavPath = extractAudioWav(absPath, itemDir);
       if (wavPath) {
         const res = await transcribeAudio({ ...config, mode: "strict" }, wavPath);
         if (res.status === "ok") {
           asrText = res.text || "";
           asrStatus = asrText ? "completed" : "confirmed_empty";
+        } else {
+          asrStatus = "failed";
         }
+      } else {
+        asrStatus = "failed";
       }
+    } else {
+      asrStatus = "pending_agent";
     }
 
     items.push({
@@ -90,6 +104,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
       fileName: path.basename(absPath),
       safelisted: false,
       duration: Number(duration.toFixed(1)),
+      frameStatus,
       frames: frames.map((f) => f.path),
       thumbRel,
       audioStatus: audioInfo.status,
@@ -102,6 +117,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
   const manifestPath = path.join(outputDir, "native-prepare.json");
   const payload = {
     mode: "native",
+    batchId,
     generatedAt: new Date().toISOString().replace("T", " ").slice(0, 19),
     rulesVerifiedAt: bundle.verifiedAt,
     packNames: bundle.packNames,
@@ -116,14 +132,16 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
     safePhrases: bundle.safePhrases.map((p) => p.phrase),
     items,
   };
-  fs.writeFileSync(manifestPath, JSON.stringify(payload, null, 2), "utf8");
-  return { outputDir, manifestPath, items };
+  const tmpManifest = `${manifestPath}.tmp`;
+  fs.writeFileSync(tmpManifest, JSON.stringify(payload, null, 2), "utf8");
+  fs.renameSync(tmpManifest, manifestPath);
+  return { outputDir, manifestPath, batchId, items };
 }
 
 /**
  * Phase 2 of Native Mode:
- * Takes the host Agent's raw blind OCR + judge output JSON, enforces ALL 6 mechanical code guards,
- * appends the TSV ledger, updates review-queue.json, and builds compliance-report.html.
+ * Strictly binds each judgment to a prepared manifest item, enforces channel completeness
+ * and all 6 mechanical code guards, and atomically commits ledger + queue + HTML report.
  */
 export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}) {
   const outputDir = path.resolve(options.outputDir || config.outputDir || "./output");
@@ -131,19 +149,53 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
   const queuePath = path.join(outputDir, "review-queue.json");
   const manifestPath = path.join(outputDir, "native-prepare.json");
 
+  // P0-2 Fix: Require a valid prepared manifest before accepting any judgments
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`未找到预处理清单 ${manifestPath}，请先执行 prepare 生成待审清单再运行 finalize。`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (!manifest || !Array.isArray(manifest.items)) {
+    throw new Error(`预处理清单格式无效: ${manifestPath}`);
+  }
+  if (judgmentsInput?.batchId && manifest.batchId && judgmentsInput.batchId !== manifest.batchId) {
+    throw new Error(`batchId 不匹配: 清单为 ${manifest.batchId}，提交为 ${judgmentsInput.batchId}`);
+  }
+
+  const prepById = new Map();
+  const prepByFile = new Map();
+  for (const it of manifest.items) {
+    if (it.id) prepById.set(it.id, it);
+    if (it.file) prepByFile.set(path.resolve(it.file), it);
+  }
+
+  const rawItems = Array.isArray(judgmentsInput) ? judgmentsInput : judgmentsInput?.items || [];
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw new Error("判罚 JSON 中未包含任何 items 条目。");
+  }
+
+  // Validate ALL bindings before touching disk (reject unknown IDs, ID/path mismatches, duplicates)
+  const boundPairs = [];
+  const seenManifestIds = new Set();
+  for (let i = 0; i < rawItems.length; i++) {
+    const raw = rawItems[i] || {};
+    const byId = raw.id ? prepById.get(raw.id) : null;
+    const byFile = raw.file ? prepByFile.get(path.resolve(raw.file)) : null;
+    if (byId && byFile && byId.id !== byFile.id) {
+      throw new Error(`第 ${i + 1} 条判罚的 id (${raw.id}) 与 file (${raw.file}) 指向不同素材，已拒绝写入。`);
+    }
+    const prep = byId || byFile;
+    if (!prep) {
+      throw new Error(`第 ${i + 1} 条判罚无法匹配预处理清单中的素材 (id=${raw.id || "-"}, file=${raw.file || "-"})。`);
+    }
+    if (seenManifestIds.has(prep.id)) {
+      throw new Error(`判罚提交中存在重复条目: ${prep.id}`);
+    }
+    seenManifestIds.add(prep.id);
+    boundPairs.push({ raw, prep });
+  }
+
   fs.mkdirSync(outputDir, { recursive: true });
   ensureLedgerHeader(ledgerPath);
-
-  const prepMap = new Map();
-  if (fs.existsSync(manifestPath)) {
-    try {
-      const prep = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-      for (const it of prep.items || []) {
-        if (it.file) prepMap.set(path.resolve(it.file), it);
-        if (it.id) prepMap.set(it.id, it);
-      }
-    } catch {}
-  }
 
   const existingMap = new Map();
   if (fs.existsSync(queuePath)) {
@@ -155,14 +207,15 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
     } catch {}
   }
 
-  const rawItems = Array.isArray(judgmentsInput) ? judgmentsInput : judgmentsInput?.items || [];
   const results = [];
+  const ledgerRows = [];
   const stats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0 };
+  const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
 
-  for (let i = 0; i < rawItems.length; i++) {
-    const raw = rawItems[i] || {};
-    const prep = prepMap.get(raw.id) || (raw.file ? prepMap.get(path.resolve(raw.file)) : null) || {};
-    const absFile = path.resolve(raw.file || prep.file || `unknown_${i + 1}.mp4`);
+  for (let i = 0; i < boundPairs.length; i++) {
+    const { raw, prep } = boundPairs[i];
+    // Always trust the canonical manifest file path, never an arbitrary unverified raw.file
+    const absFile = path.resolve(prep.file);
     const fileName = path.basename(absFile);
 
     if (prep.safelisted) {
@@ -185,11 +238,30 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
       results.push(safeItem);
       stats.pass++;
       existingMap.set(absFile, safeItem);
+      ledgerRows.push([ts, "通过", "SAFELIST_CONFIRMED", safeItem.evidence, sanitizeTsvCell(absFile), ""].join("\t"));
       continue;
     }
 
+    // P0-1 Fix: Explicitly track required channel completion in native mode
+    const channelIssues = [];
+    if (prep.frameStatus !== "ok" || !Array.isArray(prep.frames) || prep.frames.length === 0) {
+      channelIssues.push("视频抽帧失败或0帧");
+    }
     const ocrText = String(raw.ocrText ?? raw.ocr_text ?? "").trim();
+    const ocrStatus = raw.ocrStatus || raw.ocr_status || (ocrText ? "completed" : "unspecified");
+    if (!["completed", "confirmed_empty"].includes(ocrStatus)) {
+      channelIssues.push(`OCR通道状态未确认(${ocrStatus})`);
+    }
+
     const asrText = String(raw.asrText ?? raw.asr_text ?? prep.asrText ?? "").trim();
+    const asrStatus =
+      raw.asrStatus ||
+      raw.asr_status ||
+      (asrText ? "completed" : prep.asrStatus === "confirmed_empty" ? "confirmed_empty" : prep.asrStatus || "unspecified");
+    if (!["completed", "confirmed_empty"].includes(asrStatus)) {
+      channelIssues.push(`口播ASR通道未完成(${asrStatus})`);
+    }
+
     const guarded = applyMechanicalGuards({
       rawJudge: {
         verdict: raw.verdict,
@@ -214,19 +286,28 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
 
     const visEnabled = Boolean(raw.visionVerdict || raw.vision_verdict);
     const merged = mergeChannelVerdicts(guarded.verdict, raw.visionVerdict || raw.vision_verdict, visEnabled);
+    let finalVerdict = merged.verdict;
     const finalRules = [...new Set([...guarded.rules, ...(merged.visionTag ? [merged.visionTag] : [])])];
+
+    // Never issue a clean pass when any required channel failed or was left unconfirmed
+    if (finalVerdict === "pass" && channelIssues.length > 0) {
+      finalVerdict = "gray";
+      if (!finalRules.includes("CHANNEL_INCOMPLETE")) finalRules.push("CHANNEL_INCOMPLETE");
+    }
+
     const legalRefs = [...new Set(finalRules.map((id) => bundle.rulesById[id]?.legalRef).filter(Boolean))];
     let fixHint = guarded.fixHint;
-    if (!fixHint && merged.verdict !== "pass") {
+    if (!fixHint && finalVerdict !== "pass") {
       const matched = bundle.rules.find((r) => finalRules.includes(r.id));
       if (matched?.fixHint) fixHint = matched.fixHint;
     }
 
-    const silentNote = raw.silentNote || prep.silentNote || "";
+    const silentNote = prep.silentNote || "";
     const evParts = [
       guarded.evidence,
       guarded.quote ? `引用: 「${guarded.quote}」` : "",
       raw.visionEvidence ? `画面: ${raw.visionEvidence}` : "",
+      channelIssues.length ? `通道缺口: ${channelIssues.join("; ")}` : "",
       guarded.noiseDropped ? `丢噪:${guarded.noiseDropped}` : "",
       silentNote,
     ].filter(Boolean);
@@ -235,7 +316,7 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
       id: `item_${Date.now()}_${i + 1}`,
       file: absFile,
       fileName,
-      verdict: merged.verdict,
+      verdict: finalVerdict,
       rules: finalRules,
       legalRefs,
       quote: guarded.quote,
@@ -253,15 +334,12 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
     stats[item.verdict] = (stats[item.verdict] || 0) + 1;
     if (silentNote) stats.silent++;
     existingMap.set(absFile, item);
-
-    const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
-    fs.appendFileSync(
-      ledgerPath,
-      [ts, verdictToZh(item.verdict), sanitizeTsvCell(item.rules.join(",")), sanitizeTsvCell(item.evidence), sanitizeTsvCell(item.file), ""].join("\t") + "\n",
-      "utf8"
+    ledgerRows.push(
+      [ts, verdictToZh(item.verdict), sanitizeTsvCell(item.rules.join(",")), sanitizeTsvCell(item.evidence), sanitizeTsvCell(absFile), ""].join("\t")
     );
   }
 
+  // Commit queue + report + ledger together after full validation
   const allItems = [...existingMap.values()];
   const allStats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0 };
   for (const it of allItems) {
@@ -270,7 +348,7 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
   }
 
   const queuePayload = {
-    generatedAt: new Date().toISOString().replace("T", " ").slice(0, 19),
+    generatedAt: ts,
     rulesVerifiedAt: bundle.verifiedAt,
     packNames: bundle.packNames,
     disclaimer: bundle.disclaimer,
@@ -280,6 +358,10 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
   const tmpQ = `${queuePath}.tmp`;
   fs.writeFileSync(tmpQ, JSON.stringify(queuePayload, null, 2), "utf8");
   fs.renameSync(tmpQ, queuePath);
+
+  if (ledgerRows.length > 0) {
+    fs.appendFileSync(ledgerPath, ledgerRows.join("\n") + "\n", "utf8");
+  }
 
   const htmlPath = generateStaticHtmlReport({
     outputDir,

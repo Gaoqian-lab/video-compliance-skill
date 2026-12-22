@@ -1,12 +1,12 @@
 name: 企业/团队免费官方登记申请
-description: 公司或团队封装/集成 Video Compliance Guard 时，可免费参与官方登记计划，获取官方编号（VCG-AUTH-YYYY-NNN）与月度规则更新提醒
+description: 公司或团队封装/集成 Video Compliance Guard 时，可免费参与官方登记计划，获取官方编号（VCG-AUTH-YYYY-NNN）与规则更新提醒
 title: "[企业官方登记] <请填写企业或团队名称>"
 labels: ["enterprise-registration"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢使用 **Video Compliance Guard**（MIT 开源协议）！参与企业/团队免费官方登记后，作者将为您发放官方登记编号（`VCG-AUTH-YYYY-NNN`），并同步月度规则库更新提醒。
+        感谢使用 **Video Compliance Guard**（MIT 开源协议）！参与企业/团队免费官方登记后，作者将为您发放官方登记编号（`VCG-AUTH-YYYY-NNN`），并同步规则库更新提醒。
   - type: input
     id: org
     attributes:

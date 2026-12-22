@@ -4,7 +4,7 @@
 > **8GB RAM friendly** · Blind two-pass anti-hallucination architecture · Code-level mechanical guards · **100% MIT Open Source**  
 > Works with **GitHub CLI / WorkBuddy / DSH / Claude Code / Codex / Antigravity / Cursor**.
 
-📅 **Rule Library Last Verified: `2026-12-21`** (Free forever, updated monthly)  
+📅 **Rule Library Last Verified: `2026-12-21`** (Free forever, updated periodically)  
 📖 [中文文档 (README.md)](./README.md) ｜ [Attribution & Free Enterprise Authorization](./COMMERCIAL-AUTH.md)
 
 ## ⚠️ Disclaimer
@@ -31,5 +31,5 @@ node src/cli.mjs review --output "./output"
 
 ## Attribution, Free Enterprise Authorization & Consulting
 - **MIT Licensed**: Original author `Gaoqian-lab`. Please preserve the MIT copyright/permission notice and credit the repository when citing or wrapping (see [NOTICE](./NOTICE)).
-- **Free Official Enterprise Registration**: Organizations packaging or integrating this skill are welcome to register for free via [COMMERCIAL-AUTH.md](./COMMERCIAL-AUTH.md) to receive an official ID (`VCG-AUTH-YYYY-NNN`) and monthly rule updates.
+- **Free Official Enterprise Registration**: Organizations packaging or integrating this skill are welcome to register for free via [COMMERCIAL-AUTH.md](./COMMERCIAL-AUTH.md) to receive an official ID (`VCG-AUTH-YYYY-NNN`) and periodic rule updates.
 - **Paid Enterprise Consulting**: Need NAS scheduled scanning, multi-store workflows, or private team deployment? Open an inquiry or contact the author directly.

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { computeFileSha256 } from "./fingerprint.mjs";
 import { VIDEO_EXTENSIONS } from "./media.mjs";
 
 export function readLatestLedgerRows(ledgerPath) {
@@ -125,8 +126,10 @@ export function runBatchIsolation(ledgerPath, { apply = false } = {}) {
 
   for (const [src, cols] of latest.entries()) {
     if (cols[1] !== "违规") continue;
+    const shaMatch = String(cols[5] || "").match(/SHA256:([a-f0-9]{12,64})/i);
+    const expectedShaPrefix = shaMatch ? shaMatch[1].toLowerCase() : "";
     if (fs.existsSync(src)) {
-      todo.push({ src, ruleId: cols[2] || "VIOLATION", evidence: cols[3] || "" });
+      todo.push({ src, ruleId: cols[2] || "VIOLATION", evidence: cols[3] || "", expectedShaPrefix });
     } else if (cols[5] && fs.existsSync(cols[5])) {
       alreadyIsolated.push(cols[5]);
     }
@@ -140,6 +143,12 @@ export function runBatchIsolation(ledgerPath, { apply = false } = {}) {
   const failed = [];
   for (const item of todo) {
     try {
+      if (item.expectedShaPrefix) {
+        const cur = computeFileSha256(item.src);
+        if (!cur.sha256.startsWith(item.expectedShaPrefix)) {
+          throw new Error("文件在审核后已被修改或替换（SHA-256 不一致），已跳过隔离以防误删新素材");
+        }
+      }
       const m = isolateSingleFile(item.src, ledgerPath, item.ruleId);
       moved.push(m);
     } catch (e) {

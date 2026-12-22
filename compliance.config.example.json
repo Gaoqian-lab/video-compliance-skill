@@ -43,5 +43,13 @@
   "reviewServer": {
     "host": "127.0.0.1",
     "port": 8911
+  },
+  "pricing": {
+    "currency": "CNY",
+    "llm": { "inputPerMillion": 2.0, "outputPerMillion": 8.0 },
+    "vision": { "inputPerMillion": 3.0, "outputPerMillion": 9.0 },
+    "asrPerMinute": 0.0,
+    "nativePointsPer10kTokens": null,
+    "tokensPerImage": 765
   }
 }

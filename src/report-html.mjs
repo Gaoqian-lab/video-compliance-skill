@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { formatPostAuditSummary } from "./metering.mjs";
 
 function esc(s) {
   return String(s || "")
@@ -9,21 +10,40 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
+function redactAbsPaths(s) {
+  return String(s || "")
+    .replace(/（(?:[A-Za-z]:[\\/]|\/)[^）\r\n\u2028\u2029]*）/g, "（[本地路径已脱敏]）")
+    .replace(/「(?:[A-Za-z]:[\\/]|\/)[^」\r\n\u2028\u2029]*」/g, "「[本地路径已脱敏]」")
+    .replace(/《(?:[A-Za-z]:[\\/]|\/)[^》\r\n\u2028\u2029]*》/g, "《[本地路径已脱敏]》")
+    .replace(/\((?:[A-Za-z]:[\\/]|\/)(?:[^()\r\n\u2028\u2029]|\([^()\r\n\u2028\u2029]*\))*\)/g, "([本地路径已脱敏])")
+    .replace(
+      /(^|[ \t\r\n\u2028\u2029:：])(?:[A-Za-z]:[\\/]|\/)(?:[^\r\n\u2028\u2029"'<>」，;；｜| \t]|(?:[ \t]+(?!(?:与|和|失败|已|未|被)|[A-Za-z]:[\\/]|\/)))*/g,
+      "$1[本地路径已脱敏]"
+    );
+}
+
 function embedThumb(outputDir, thumbRel) {
-  if (!thumbRel) return "";
-  const full = path.join(outputDir, thumbRel);
-  if (!fs.existsSync(full)) return "";
+  if (!thumbRel || typeof thumbRel !== "string") return "";
   try {
-    const b64 = fs.readFileSync(full).toString("base64");
+    const realRoot = fs.realpathSync(path.resolve(outputDir));
+    const candidate = path.resolve(realRoot, thumbRel);
+    if (!candidate.startsWith(realRoot + path.sep) || !fs.existsSync(candidate)) return "";
+    const lst = fs.lstatSync(candidate);
+    if (!lst.isFile() || lst.isSymbolicLink()) return "";
+    const realFull = fs.realpathSync(candidate);
+    if (!realFull.startsWith(realRoot + path.sep)) return "";
+    const b64 = fs.readFileSync(realFull).toString("base64");
     return `data:image/jpeg;base64,${b64}`;
   } catch {
     return "";
   }
 }
 
-export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) {
+export function generateStaticHtmlReport({ outputDir, bundle, stats, results, metering = null }) {
   const now = new Date().toISOString().replace("T", " ").slice(0, 19);
   const reportPath = path.join(outputDir, "compliance-report.html");
+  const meteringText = metering ? formatPostAuditSummary(metering) : "";
+  const dupTotal = results.filter((r) => r.duplicateInfo?.isDuplicate).length;
 
   const cardsHtml = results
     .map((r) => {
@@ -39,20 +59,24 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) 
       const imgData = embedThumb(outputDir, r.thumbRel);
       const tags = (r.rules || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
       const silentBadge = r.silentNote ? `<span class="tag silent">🔇 ${esc(r.silentNote)}</span>` : "";
+      const dupBadge = r.duplicateInfo?.isDuplicate
+        ? `<span class="tag dup">🔁 重复上传 #${esc(r.duplicateInfo.duplicateCount)}</span>`
+        : "";
       const hasTranscript = Boolean(r.asrText || r.ocrText);
       const legalText = Array.isArray(r.legalRefs) && r.legalRefs.length ? r.legalRefs.join("；") : "";
 
       return `
-      <article class="card ${cls}" data-verdict="${esc(r.verdict)}" data-silent="${r.silentNote ? "1" : "0"}">
+      <article class="card ${cls}" data-verdict="${esc(r.verdict)}" data-silent="${r.silentNote ? "1" : "0"}" data-dup="${r.duplicateInfo?.isDuplicate ? "1" : "0"}">
         <div class="card-head">
           <span class="badge ${cls}">${label}</span>
-          <strong class="fname" title="${esc(r.file)}">${esc(r.fileName)}</strong>
-          <div class="tags">${tags}${silentBadge}</div>
+          <strong class="fname">${esc(r.fileName)}</strong>
+          <div class="tags">${tags}${silentBadge}${dupBadge}</div>
         </div>
         <div class="card-body">
           ${imgData ? `<img class="thumb" src="${imgData}" alt="keyframe" />` : ""}
           <div class="meta">
-            <p><strong>判定说明：</strong>${esc(r.evidence)}</p>
+            <p><strong>判定说明：</strong>${esc(redactAbsPaths(r.evidence))}</p>
+            ${r.duplicateInfo?.shareProofText ? `<pre class="dup-proof">${esc(r.duplicateInfo.shareProofText)}</pre>` : r.duplicateInfo?.proofText ? `<pre class="dup-proof">${esc(redactAbsPaths(r.duplicateInfo.proofText))}</pre>` : ""}
             ${r.quote ? `<p class="quote"><strong>逐字引文：</strong>「${esc(r.quote)}」</p>` : ""}
             ${legalText ? `<p><strong>参考依据：</strong>${esc(legalText)}</p>` : ""}
             ${r.fixHint ? `<p class="fix"><strong>修改建议：</strong>${esc(r.fixHint)}</p>` : ""}
@@ -78,6 +102,7 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) 
     h1 { margin:0 0 8px; font-size:24px; }
     .sub { color:var(--muted); font-size:13px; margin-bottom:16px; }
     .disclaimer { background:#fffbeb; border:1px solid #fde68a; border-left:4px solid #f59e0b; padding:12px 16px; border-radius:8px; font-size:13px; color:#78350f; margin-bottom:20px; }
+    .metering { background:#eff6ff; border:1px solid #bfdbfe; border-left:4px solid #2563eb; padding:10px 14px; border-radius:8px; font-size:13px; color:#1e3a8a; margin-bottom:18px; white-space:pre-line; }
     .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:12px; margin-bottom:18px; }
     .kpi { background:var(--card); border-radius:10px; padding:14px 16px; box-shadow:0 1px 3px rgba(0,0,0,.06); cursor:pointer; border:2px solid transparent; }
     .kpi.active { border-color:#2563eb; }
@@ -93,6 +118,8 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) 
     .tags { display:flex; flex-wrap:wrap; gap:6px; margin-left:auto; }
     .tag { background:#f3f4f6; color:#374151; font-size:12px; padding:2px 8px; border-radius:6px; }
     .tag.silent { background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .tag.dup { background:#f3e8ff; color:#6b21a8; border:1px solid #d8b4fe; }
+    .dup-proof { background:#faf5ff; border:1px solid #d8b4fe; color:#581c87; font-size:12px; white-space:pre-wrap; padding:8px 10px; border-radius:6px; margin:6px 0; }
     .card-body { display:flex; gap:14px; align-items:flex-start; }
     .thumb { width:120px; height:160px; object-fit:cover; border-radius:8px; background:#111; flex-shrink:0; }
     .meta { flex:1; font-size:14px; }
@@ -109,9 +136,11 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) 
   <div class="wrap">
     <h1>短视频合规预审报告（只读静态版）</h1>
     <div class="sub">
-      生成时间：${esc(now)} ｜ 规则包：${esc(bundle.packNames.join(" + "))} ｜ <strong>规则库核验更新时间：${esc(bundle.verifiedAt)}</strong>${bundle.isStale ? " ⚠️ 距今已超期，建议拉取最新规则库" : ""}
+      生成时间：${esc(now)} ｜ 规则包：${esc(bundle.packNames.join(" + "))} ｜ <strong>规则库核验更新时间：${esc(bundle.verifiedAt)}</strong>${bundle.isStale ? " ⚠️ 距今已超期，建议拉取最新规则库" : ""}<br />
+      🔒 静态报告已自动隐藏本机绝对路径（完整台账与指纹库路径请在本地交互审片台查看）
     </div>
     <div class="disclaimer">${esc(bundle.disclaimer)}</div>
+    ${meteringText ? `<div class="metering">${esc(meteringText)}</div>` : ""}
 
     <div class="kpis">
       <div class="kpi active" onclick="filterCards('all', this)"><div class="num">${results.length}</div><div class="lab">全部素材</div></div>
@@ -119,6 +148,7 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) 
       <div class="kpi g" onclick="filterCards('gray', this)"><div class="num">${stats.gray}</div><div class="lab">🟡 灰色待复核</div></div>
       <div class="kpi p" onclick="filterCards('pass', this)"><div class="num">${stats.pass}</div><div class="lab">🟢 通过</div></div>
       <div class="kpi" onclick="filterCards('silent', this)"><div class="num">${stats.silent}</div><div class="lab">🔇 无声成品提醒</div></div>
+      <div class="kpi" onclick="filterCards('dup', this)"><div class="num">${dupTotal}</div><div class="lab">🔁 重复上传拦截</div></div>
     </div>
 
     <section id="list">${cardsHtml || "<p>本次无新审核素材。</p>"}</section>
@@ -130,6 +160,7 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results }) 
       document.querySelectorAll('.card').forEach(c => {
         if (v === 'all') c.style.display = '';
         else if (v === 'silent') c.style.display = c.dataset.silent === '1' ? '' : 'none';
+        else if (v === 'dup') c.style.display = c.dataset.dup === '1' ? '' : 'none';
         else c.style.display = c.dataset.verdict === v ? '' : 'none';
       });
     }

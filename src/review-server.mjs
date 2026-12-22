@@ -2,10 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { appendSafePhrase, appendSafelist, loadConfig, saveModeToConfig, STANDARD_DISCLAIMER, VALID_MODES } from "./config.mjs";
+import { appendSafePhrase, appendSafelist, isLoopbackUrl, loadConfig, saveModeToConfig, STANDARD_DISCLAIMER, VALID_MODES } from "./config.mjs";
+import { computeFileSha256, getFingerprintIndexPath, updateFingerprintDecision } from "./fingerprint.mjs";
 import { isolateSingleFile, validateSourceVideo } from "./isolate.mjs";
 import { checkFfmpeg } from "./media.mjs";
+import { formatPostAuditSummary } from "./metering.mjs";
 import { checkOllamaReachable, hasLocalWhisper, resolveApiKey } from "./providers/index.mjs";
+import { getWatchLogPath, readWatchLog } from "./watch.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MIME_MAP = {
@@ -161,6 +164,16 @@ const REVIEW_PAGE_HTML = `<!doctype html>
     .mode-card.active { border-color:#3b82f6; background:#172554; }
     .mode-card .mc-title { display:block; margin:0 0 4px; font-size:15px; font-weight:700; }
     .mode-card .mc-desc { display:block; margin:0; font-size:12px; color:#cbd5e1; line-height:1.5; }
+    .path-bar { background:#111827; border-bottom:1px solid #1e293b; padding:8px 20px; font-size:12px; color:#cbd5e1; display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+    .path-code { background:#0f172a; border:1px solid #334155; padding:3px 8px; border-radius:6px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#93c5fd; word-break:break-all; }
+    .meter-bar { background:#172554; border-bottom:1px solid #1d4ed8; padding:10px 20px; font-size:12px; color:#dbeafe; white-space:pre-line; display:none; }
+    .search-box { background:#1e293b; border:1px solid #475569; color:#f8fafc; border-radius:999px; padding:6px 14px; font-size:13px; min-width:260px; flex:1; max-width:420px; }
+    .dup-box { background:#3b0764; border:1px solid #7e22ce; border-radius:8px; padding:8px 10px; font-size:12px; color:#f3e8ff; white-space:pre-line; line-height:1.5; }
+    .btn-dup { background:#9333ea; }
+    .log-wrap { padding:16px 20px 60px; max-width:1400px; margin:0 auto; }
+    .log-table { width:100%; border-collapse:collapse; font-size:12px; background:#1e293b; border-radius:10px; overflow:hidden; }
+    .log-table th, .log-table td { border-bottom:1px solid #334155; padding:8px 10px; text-align:left; vertical-align:top; word-break:break-all; }
+    .log-table th { background:#0f172a; color:#94a3b8; font-weight:600; }
   </style>
 </head>
 <body>
@@ -174,6 +187,8 @@ const REVIEW_PAGE_HTML = `<!doctype html>
       <div class="meta-bar">仅限 127.0.0.1 · 会话令牌鉴权</div>
     </div>
   </header>
+  <div class="path-bar" id="pathBar"></div>
+  <div class="meter-bar" id="meterBar"></div>
   <div class="modal-mask" id="modeModal">
     <div class="modal-box">
       <div class="row"><strong>⚙️ 选择默认审核模式（三档自由切换）</strong><button class="pill" id="closeModeBtn">关闭</button></div>
@@ -185,12 +200,15 @@ const REVIEW_PAGE_HTML = `<!doctype html>
   <div class="disclaimer" id="disclaimer"></div>
   <div class="toolbar" id="toolbar"></div>
   <main class="grid" id="grid"></main>
+  <section class="log-wrap" id="logWrap" style="display:none;"></section>
 
   <script>
     const TOKEN = new URLSearchParams(location.search).get('token') || '';
     const VERDICT_LABEL = { violation: '高风险违规', gray: '灰色待复核', pass: '已通过', error: '处理出错' };
     let DATA = null;
     let FILTER = 'pending';
+    let SEARCH = '';
+    let LOG_REQ_SEQ = 0;
 
     function authHeaders(extra) {
       return Object.assign({ 'x-vcg-token': TOKEN }, extra || {});
@@ -203,21 +221,59 @@ const REVIEW_PAGE_HTML = `<!doctype html>
       return node;
     }
 
+    async function copyText(text, btn, doneLabel) {
+      try {
+        await navigator.clipboard.writeText(text);
+        const old = btn.textContent;
+        btn.textContent = doneLabel || '✅ 已复制';
+        setTimeout(() => { btn.textContent = old; }, 1600);
+      } catch {
+        prompt('请手动复制以下内容：', text);
+      }
+    }
+
+    function renderPathBar() {
+      const bar = document.getElementById('pathBar');
+      bar.replaceChildren();
+      const paths = DATA?.paths;
+      if (!paths) return;
+      bar.appendChild(el('span', '', '📊 审核台账：'));
+      bar.appendChild(el('span', 'path-code', paths.ledgerPath || ''));
+      const copyLedgerBtn = el('button', 'pill', '📋 复制台账路径');
+      copyLedgerBtn.addEventListener('click', () => copyText(paths.ledgerPath || '', copyLedgerBtn, '✅ 已复制路径'));
+      bar.appendChild(copyLedgerBtn);
+      bar.appendChild(el('span', '', '指纹库：'));
+      bar.appendChild(el('span', 'path-code', paths.fingerprintPath || ''));
+    }
+
     function buildToolbar() {
       const bar = document.getElementById('toolbar');
       bar.replaceChildren();
+      const dupCount = (DATA?.items || []).filter(x => x.duplicateInfo && x.duplicateInfo.isDuplicate).length;
       const filters = [
         ['pending', '待复核（违规 + 灰色 + 出错）'],
         ['violation', '🔴 仅看违规'],
         ['gray', '🟡 仅看灰色'],
+        ['duplicate', '🔁 重复上传 (' + dupCount + ')'],
         ['error', '❌ 仅看出错'],
         ['all', '全部素材'],
+        ['ledger', '📜 往期台账记录'],
+        ['watch', '📂 文件夹监控日志'],
       ];
       for (const [key, label] of filters) {
         const btn = el('button', 'pill' + (FILTER === key ? ' active' : ''), label);
-        btn.addEventListener('click', () => { FILTER = key; buildToolbar(); render(); });
+        btn.addEventListener('click', () => { FILTER = key; buildToolbar(); renderView(); });
         bar.appendChild(btn);
       }
+      const input = el('input', 'search-box');
+      input.type = 'search';
+      input.placeholder = '🔍 搜索文件名、路径、规则、引文或 SHA-256 指纹...';
+      input.value = SEARCH;
+      input.addEventListener('input', (e) => {
+        SEARCH = String(e.target.value || '').trim();
+        renderView();
+      });
+      bar.appendChild(input);
     }
 
     async function load() {
@@ -230,17 +286,140 @@ const REVIEW_PAGE_HTML = `<!doctype html>
       document.getElementById('disclaimer').textContent = DATA.disclaimer || '';
       document.getElementById('meta').textContent =
         '规则库更新日期：' + (DATA.rulesVerifiedAt || '-') + ' ｜ 规则包：' + (DATA.packNames || []).join(' + ');
+      renderPathBar();
+      const mb = document.getElementById('meterBar');
+      if (DATA.meteringSummary) {
+        mb.textContent = DATA.meteringSummary;
+        mb.style.display = 'block';
+      } else {
+        mb.style.display = 'none';
+      }
       buildToolbar();
+      renderView();
+    }
+
+    function renderView() {
+      const grid = document.getElementById('grid');
+      const logWrap = document.getElementById('logWrap');
+      if (FILTER === 'ledger') {
+        grid.style.display = 'none';
+        logWrap.style.display = 'block';
+        loadLedgerView();
+        return;
+      }
+      if (FILTER === 'watch') {
+        grid.style.display = 'none';
+        logWrap.style.display = 'block';
+        loadWatchView();
+        return;
+      }
+      logWrap.style.display = 'none';
+      grid.style.display = 'grid';
       render();
+    }
+
+    async function loadLedgerView() {
+      const seq = ++LOG_REQ_SEQ;
+      const wrap = document.getElementById('logWrap');
+      wrap.replaceChildren(el('p', 'meta-bar', '正在加载往期台账记录...'));
+      const res = await fetch('/api/ledger?limit=300&q=' + encodeURIComponent(SEARCH), { headers: authHeaders() });
+      if (seq !== LOG_REQ_SEQ || FILTER !== 'ledger') return;
+      if (!res.ok) {
+        wrap.replaceChildren(el('p', 'meta-bar', '台账加载失败'));
+        return;
+      }
+      const data = await res.json();
+      if (seq !== LOG_REQ_SEQ || FILTER !== 'ledger') return;
+      wrap.replaceChildren();
+      wrap.appendChild(el('p', 'meta-bar', '📜 台账文件：' + (data.ledgerPath || '') + ' ｜ 匹配记录 ' + (data.total || 0) + ' 条（按时间倒序）'));
+      if (!data.rows || !data.rows.length) {
+        wrap.appendChild(el('p', 'meta-bar', '暂无匹配的往期台账记录。'));
+        return;
+      }
+      const table = el('table', 'log-table');
+      const thead = el('thead');
+      const hr = el('tr');
+      for (const h of ['审核时间', '结论', '命中规则', '判定说明', '文件路径', '指纹/备注']) hr.appendChild(el('th', '', h));
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tbody = el('tbody');
+      for (const r of data.rows) {
+        const tr = el('tr');
+        tr.appendChild(el('td', '', r.time));
+        tr.appendChild(el('td', '', r.verdict));
+        tr.appendChild(el('td', '', r.rules));
+        tr.appendChild(el('td', '', r.evidence));
+        tr.appendChild(el('td', '', r.file));
+        tr.appendChild(el('td', '', r.note));
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+    }
+
+    async function loadWatchView() {
+      const seq = ++LOG_REQ_SEQ;
+      const wrap = document.getElementById('logWrap');
+      wrap.replaceChildren(el('p', 'meta-bar', '正在加载文件夹监控日志...'));
+      const res = await fetch('/api/watch-log?limit=300&q=' + encodeURIComponent(SEARCH), { headers: authHeaders() });
+      if (seq !== LOG_REQ_SEQ || FILTER !== 'watch') return;
+      if (!res.ok) {
+        wrap.replaceChildren(el('p', 'meta-bar', '监控日志加载失败'));
+        return;
+      }
+      const data = await res.json();
+      if (seq !== LOG_REQ_SEQ || FILTER !== 'watch') return;
+      wrap.replaceChildren();
+      wrap.appendChild(el('p', 'meta-bar', '📂 监控日志：' + (data.logPath || '') + ' ｜ 共 ' + (data.total || 0) + ' 条事件（启动监控：node src/cli.mjs watch <待审目录>）'));
+      if (!data.events || !data.events.length) {
+        wrap.appendChild(el('p', 'meta-bar', '暂无文件夹监控记录。可运行 node src/cli.mjs watch <待审目录> 开启实时变动与重复上传监控。'));
+        return;
+      }
+      const table = el('table', 'log-table');
+      const thead = el('thead');
+      const hr = el('tr');
+      for (const h of ['发生时间', '事件类型', '文件名', '文件路径', '指纹 / 大小', '说明 / 铁证']) hr.appendChild(el('th', '', h));
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tbody = el('tbody');
+      for (const ev of data.events) {
+        const tr = el('tr');
+        tr.appendChild(el('td', '', ev.at || ''));
+        tr.appendChild(el('td', '', ev.event || ''));
+        tr.appendChild(el('td', '', ev.fileName || ''));
+        tr.appendChild(el('td', '', ev.file || ''));
+        tr.appendChild(el('td', '', (ev.shortHash ? ev.shortHash + ' / ' : '') + (ev.sizeBytes ? ev.sizeBytes + 'B' : '-')));
+        const noteTd = el('td', '', ev.note || '');
+        if (ev.proofText) {
+          const btn = el('button', 'pill', '📋 复制重复铁证');
+          btn.style.marginLeft = '8px';
+          btn.addEventListener('click', () => copyText(ev.proofText, btn, '✅ 已复制'));
+          noteTd.appendChild(btn);
+        }
+        tr.appendChild(noteTd);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
     }
 
     function render() {
       const grid = document.getElementById('grid');
       grid.replaceChildren();
+      const q = SEARCH.toLowerCase();
       const items = (DATA?.items || []).filter(x => {
-        if (FILTER === 'pending') return x.verdict === 'violation' || x.verdict === 'gray' || x.verdict === 'error';
-        if (FILTER === 'all') return true;
-        return x.verdict === FILTER;
+        const matchFilter =
+          FILTER === 'pending'
+            ? (x.verdict === 'violation' || x.verdict === 'gray' || x.verdict === 'error')
+            : FILTER === 'duplicate'
+              ? Boolean(x.duplicateInfo && x.duplicateInfo.isDuplicate)
+              : FILTER === 'all'
+                ? true
+                : x.verdict === FILTER;
+        if (!matchFilter) return false;
+        if (!q) return true;
+        return [x.fileName, x.file, (x.rules || []).join(','), x.quote, x.evidence, x.sha256, x.duplicateInfo?.firstFileName]
+          .some(v => String(v || '').toLowerCase().includes(q));
       });
       if (!items.length) {
         const p = el('p', '', '当前筛选下没有素材。');
@@ -264,10 +443,18 @@ const REVIEW_PAGE_HTML = `<!doctype html>
         card.appendChild(vid);
 
         card.appendChild(el('div', 'ev', it.evidence || ''));
+        if (it.duplicateInfo && it.duplicateInfo.isDuplicate) {
+          card.appendChild(el('div', 'dup-box', it.duplicateInfo.proofText || ''));
+        }
         if (it.quote) card.appendChild(el('div', 'quote', '逐字引文：「' + it.quote + '」'));
         if (it.fixHint) card.appendChild(el('div', 'fix', '修改建议：' + it.fixHint));
 
         const actions = el('div', 'actions');
+        if (it.duplicateInfo && it.duplicateInfo.proofText) {
+          const bDup = el('button', 'act btn-dup', '📋 复制重复上传铁证');
+          bDup.addEventListener('click', () => copyText(it.duplicateInfo.proofText, bDup, '✅ 铁证已复制'));
+          actions.appendChild(bDup);
+        }
         const bPass = el('button', 'act btn-pass', '✅ 改判通过');
         bPass.addEventListener('click', () => decide(it.id, 'pass'));
         actions.appendChild(bPass);
@@ -422,6 +609,7 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
     if (req.method === "GET" && url.pathname === "/") {
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
+        "referrer-policy": "no-referrer",
         "content-security-policy":
           "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
       });
@@ -436,7 +624,59 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
 
     if (req.method === "GET" && url.pathname === "/api/queue") {
       try {
-        return sendJson(res, 200, loadQueue());
+        const q = loadQueue();
+        return sendJson(res, 200, {
+          ...q,
+          meteringSummary: q.metering ? formatPostAuditSummary(q.metering) : "",
+          paths: {
+            outputDir: absOut,
+            ledgerPath,
+            fingerprintPath: getFingerprintIndexPath(absOut),
+            watchLogPath: getWatchLogPath(absOut),
+          },
+        });
+      } catch (e) {
+        return sendJson(res, 500, { error: String(e.message || e) });
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/ledger") {
+      try {
+        const qStr = String(url.searchParams.get("q") || "").trim().toLowerCase();
+        const limit = Math.max(1, Math.min(1000, parseInt(url.searchParams.get("limit") || "200", 10) || 200));
+        if (!fs.existsSync(ledgerPath)) {
+          return sendJson(res, 200, { ledgerPath, total: 0, rows: [] });
+        }
+        const lines = fs.readFileSync(ledgerPath, "utf8").split(/\r?\n/).filter(Boolean);
+        const rows = [];
+        for (let i = 1; i < lines.length; i++) {
+          const parts = lines[i].split("\t");
+          if (parts.length < 5) continue;
+          const row = {
+            time: parts[0] || "",
+            verdict: parts[1] || "",
+            rules: parts[2] || "",
+            evidence: parts[3] || "",
+            file: parts[4] || "",
+            note: parts[5] || "",
+          };
+          if (!qStr || Object.values(row).some((v) => v.toLowerCase().includes(qStr))) {
+            rows.push(row);
+          }
+        }
+        rows.reverse();
+        return sendJson(res, 200, { ledgerPath, total: rows.length, rows: rows.slice(0, limit) });
+      } catch (e) {
+        return sendJson(res, 500, { error: String(e.message || e) });
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/watch-log") {
+      try {
+        const qStr = String(url.searchParams.get("q") || "").trim();
+        const limit = Math.max(1, Math.min(1000, parseInt(url.searchParams.get("limit") || "200", 10) || 200));
+        const result = readWatchLog(absOut, { limit, query: qStr });
+        return sendJson(res, 200, result);
       } catch (e) {
         return sendJson(res, 500, { error: String(e.message || e) });
       }
@@ -449,7 +689,8 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
         const llmOk = Boolean(resolveApiKey(config.providers.llm));
         const visOk = Boolean(resolveApiKey(config.providers.vision));
         const asrOk = hasLocalWhisper(config.providers.asr) || Boolean(resolveApiKey({ apiKeyEnv: config.providers.asr.apiKeyEnv, apiKey: config.providers.asr.apiKey }));
-        const ollama = await checkOllamaReachable(config.providers.ollama.baseUrl);
+        const ollamaUrl = config.providers.ollama.baseUrl;
+        const ollama = isLoopbackUrl(ollamaUrl) ? await checkOllamaReachable(ollamaUrl) : { ok: false, models: [] };
         const whisperOk = hasLocalWhisper(config.providers.asr);
         return sendJson(res, 200, {
           mode: config.mode,
@@ -493,8 +734,7 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
     }
 
     if (req.method === "POST" && url.pathname === "/api/decide") {
-      const origin = String(req.headers.origin || "").toLowerCase();
-      if (origin && origin !== `http://127.0.0.1:${actualPort}` && origin !== `http://localhost:${actualPort}`) {
+      if (!isSameOriginPost(req, actualPort)) {
         return sendJson(res, 403, { error: "Forbidden origin" });
       }
       try {
@@ -511,11 +751,13 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
           item.verdict = "pass";
           item.reviewNote = `已人工复核放行 (${ts})`;
           fs.appendFileSync(ledgerPath, [ts, "通过", "HUMAN_REVIEW_PASS", `人工复核放行｜原证据: ${safeEv}`, safeFile, ""].join("\t") + "\n", "utf8");
+          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["HUMAN_REVIEW_PASS"], evidence: item.reviewNote, file: item.file });
         } else if (body.action === "safelist") {
           appendSafelist(item.file);
           item.verdict = "pass";
           item.reviewNote = `已放行并加入文件白名单 (${ts})`;
           fs.appendFileSync(ledgerPath, [ts, "通过", "SAFELIST_CONFIRMED", `人工放行并加白文件｜原证据: ${safeEv}`, safeFile, ""].join("\t") + "\n", "utf8");
+          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["SAFELIST_CONFIRMED"], evidence: item.reviewNote, file: item.file });
         } else if (body.action === "allow_phrase") {
           const phrase = sanitizeTsvCell(body.phrase || item.quote || "");
           if (!phrase) return sendJson(res, 400, { error: "安全话术不能为空" });
@@ -523,14 +765,22 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
           item.verdict = "pass";
           item.reviewNote = `已将「${phrase}」加入安全话术白名单并放行 (${ts})`;
           fs.appendFileSync(ledgerPath, [ts, "通过", "USER_SAFE_PHRASE", `安全话术加白「${phrase}」｜原证据: ${safeEv}`, safeFile, ""].join("\t") + "\n", "utf8");
+          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["USER_SAFE_PHRASE"], evidence: item.reviewNote, file: item.file });
         } else if (body.action === "isolate") {
           if (body.confirmed !== true) {
             return sendJson(res, 400, { error: "隔离操作需要显式确认 (confirmed: true)" });
+          }
+          if (item.sha256 && fs.existsSync(item.file)) {
+            const curFp = computeFileSha256(item.file);
+            if (curFp.sha256 !== item.sha256) {
+              return sendJson(res, 409, { error: "文件在审核后已被修改或替换（SHA-256 不一致），已中止隔离以防误删新素材。" });
+            }
           }
           const moved = isolateSingleFile(item.file, ledgerPath, (item.rules || []).join(",") || "VIOLATION");
           item.verdict = "violation";
           item.file = moved.dst;
           item.reviewNote = `已安全隔离至 ${moved.dst} (${ts})`;
+          updateFingerprintDecision(absOut, item.sha256, { verdict: "violation", rules: item.rules, evidence: item.reviewNote, file: moved.dst });
         } else {
           return sendJson(res, 400, { error: "未知操作" });
         }

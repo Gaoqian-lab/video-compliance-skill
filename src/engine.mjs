@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  checkDuplicateFile,
+  loadFingerprintIndex,
+  recordAuditFingerprint,
+  saveFingerprintIndex,
+} from "./fingerprint.mjs";
+import {
   applyMechanicalGuards,
   checkSilentFinishedVideo,
   mergeChannelVerdicts,
@@ -12,6 +18,14 @@ import {
   extractAudioWav,
   extractKeyframes,
 } from "./media.mjs";
+import {
+  calculateCostRmb,
+  compareElapsedTime,
+  createEmptyUsage,
+  estimateBatchPlan,
+  recordUsage,
+  resolvePricing,
+} from "./metering.mjs";
 import { callTextLLM, callVisionModel, transcribeAudio } from "./providers/index.mjs";
 
 const BLIND_OCR_PROMPT = [
@@ -83,18 +97,8 @@ export function verdictToZh(v) {
   return "灰色";
 }
 
-export function estimateAuditPlan(files, config) {
-  const count = files.length;
-  const isStrict = config.mode === "strict";
-  const secPerFile = isStrict ? 35 : 12;
-  const estMin = count === 0 ? 0 : Math.max(0.2, (count * secPerFile) / 60);
-  const estCostRmb = isStrict ? 0 : +(count * 0.04).toFixed(2);
-  return {
-    count,
-    mode: config.mode,
-    estMinutes: +estMin.toFixed(1),
-    estCostRmb,
-  };
+export function estimateAuditPlan(files, config, options = {}) {
+  return estimateBatchPlan(files, config, options);
 }
 
 function sanitizeTsvCell(v) {
@@ -122,10 +126,25 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
       thumbRel: "",
       channels: { ocr: "skipped_safelist", asr: "skipped_safelist", vision: "skipped_safelist" },
       guardTags: ["文件白名单秒过"],
+      metering: {
+        durationSec: 0,
+        framesCount: 0,
+        safelisted: true,
+        skippedAsrOrLlm: true,
+        ...createEmptyUsage(),
+        costRmb: 0,
+      },
     };
   }
 
   const tmpDir = createTempWorkDir("vc-item-");
+  const usage = createEmptyUsage();
+  const onUsage = (entry) => {
+    recordUsage(usage, entry);
+    if (typeof options.onUsage === "function") options.onUsage(entry);
+  };
+  let totalFramesCount = 0;
+  let skippedAsrOrLlm = false;
   try {
     const channelIssues = [];
 
@@ -151,6 +170,7 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
     if (frames.length === 0) {
       throw new Error("抽帧失败（视频文件可能已损坏或编码不受支持）");
     }
+    totalFramesCount += frames.length;
 
     let thumbRel = "";
     if (thumbsDir) {
@@ -173,7 +193,8 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
         const ocrRes = await callVisionModel(
           config,
           BLIND_OCR_PROMPT,
-          frames.map((f) => f.path)
+          frames.map((f) => f.path),
+          { onUsage }
         );
         ocrText = String(ocrRes?.text || "").trim();
         ocrStatus = ocrText ? "completed" : "confirmed_empty";
@@ -192,11 +213,16 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
     } else if (audioInfo.noAudio || audioInfo.meanDb < (config.media.silenceMeanDb ?? -55)) {
       asrStatus = "confirmed_empty";
       asrEngine = audioInfo.noAudio ? "no_audio" : "silent";
+      skippedAsrOrLlm = true;
     } else {
       const wavPath = extractAudioWav(absPath, tmpDir);
       const asrRes = await transcribeAudio(config, wavPath);
       asrText = asrRes.text || "";
       asrEngine = asrRes.engine || "unknown";
+      if (asrEngine === "cloud-asr" && Number.isFinite(duration) && duration > 0) {
+        usage.asrDurationSec += Number(duration);
+        if (typeof options.onAsrSeconds === "function") options.onAsrSeconds(Number(duration));
+      }
       if (asrRes.status === "ok") {
         asrStatus = asrText ? "completed" : "confirmed_empty";
       } else {
@@ -213,10 +239,12 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
 
     let rawJudge = { verdict: "gray", rules: [], quote: "", evidence: "文本判罚未返回有效 JSON" };
     if (ocrText || asrText) {
-      rawJudge = await callTextLLM(config, systemPrompt, userPrompt);
+      rawJudge = await callTextLLM(config, systemPrompt, userPrompt, { onUsage });
     } else if (channelIssues.length === 0) {
+      skippedAsrOrLlm = true;
       rawJudge = { verdict: "pass", rules: ["NO_SUBTITLE"], quote: "", evidence: "确认无字幕且无口播" };
     } else {
+      skippedAsrOrLlm = true;
       rawJudge = { verdict: "gray", rules: ["CHANNEL_INCOMPLETE"], quote: "", evidence: "部分检测通道未完成，不能直接判通过" };
     }
 
@@ -258,10 +286,12 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
             sharpen: false,
             prefix: "vis_",
           });
+          totalFramesCount += visFrames.length;
           const vj = await callVisionModel(
             config,
             buildVisionRedlinePrompt(bundle),
-            visFrames.map((f) => f.path)
+            visFrames.map((f) => f.path),
+            { onUsage }
           );
           visVerdict = String(vj?.verdict || "gray").toLowerCase();
           visRules = Array.isArray(vj?.rules) ? vj.rules : [];
@@ -303,6 +333,17 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
       silentCheck.flagged ? silentCheck.note : "",
     ].filter(Boolean);
 
+    const pricing = resolvePricing(config);
+    const itemCostRmb = calculateCostRmb({
+      mode: config.mode,
+      llmPromptTokens: usage.llmPromptTokens,
+      llmCompletionTokens: usage.llmCompletionTokens,
+      visionPromptTokens: usage.visionPromptTokens,
+      visionCompletionTokens: usage.visionCompletionTokens,
+      asrDurationSec: usage.asrDurationSec,
+      pricing,
+    });
+
     return {
       file: absPath,
       fileName: path.basename(absPath),
@@ -319,6 +360,14 @@ export async function auditSingleVideo(filePath, config, bundle, options = {}) {
       samplingNote: `抽样 ${frames.length} 帧 / 时长 ${Number(duration).toFixed(1)}s`,
       channels: { ocr: ocrStatus, asr: asrStatus, vision: visStatus },
       guardTags: guarded.guardTags,
+      metering: {
+        durationSec: +Number(duration || 0).toFixed(1),
+        framesCount: totalFramesCount,
+        safelisted: false,
+        skippedAsrOrLlm,
+        ...usage,
+        costRmb: itemCostRmb,
+      },
     };
   } finally {
     cleanupDir(tmpDir);
@@ -346,14 +395,62 @@ export async function runBatchAudit(files, config, bundle, options = {}) {
   }
 
   const results = [];
-  const stats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0 };
+  const stats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0, duplicate: 0 };
+  const startedAtMs = Date.now();
+  const planEstSeconds = Number(options.plan?.estSeconds || 0);
+  const pricing = resolvePricing(config);
+  const fpIndex = loadFingerprintIndex(outputDir);
+  const batchUsage = createEmptyUsage();
+  let totalDurationSec = 0;
+  let totalFrames = 0;
+  let safelistHits = 0;
+  let skippedAsrOrLlmCount = 0;
 
-  function persistQueue() {
+  function buildBatchMetering(finalElapsedMs = null) {
+    const costRmb = calculateCostRmb({
+      mode: config.mode,
+      llmPromptTokens: batchUsage.llmPromptTokens,
+      llmCompletionTokens: batchUsage.llmCompletionTokens,
+      visionPromptTokens: batchUsage.visionPromptTokens,
+      visionCompletionTokens: batchUsage.visionCompletionTokens,
+      asrDurationSec: batchUsage.asrDurationSec,
+      pricing,
+    });
+    const timing =
+      finalElapsedMs !== null
+        ? compareElapsedTime({
+            estSeconds: planEstSeconds,
+            actualSeconds: finalElapsedMs / 1000,
+            context: {
+              mode: config.mode,
+              count: files.length,
+              safelistHits,
+              skippedAsrOrLlm: skippedAsrOrLlmCount,
+              errorCount: stats.error,
+              withVision: Boolean(options.withVision),
+              avgDurationSec: files.length > 0 ? totalDurationSec / files.length : 0,
+              unprobedCount: Number(options.plan?.unprobedCount || 0),
+            },
+          })
+        : null;
+    return {
+      mode: config.mode,
+      count: files.length,
+      totalDurationSec: +totalDurationSec.toFixed(1),
+      totalFrames,
+      ...batchUsage,
+      costRmb,
+      timing,
+    };
+  }
+
+  function persistQueue(finalMetering = null) {
     const mergedItems = [...existingMap.values()];
-    const mergedStats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0 };
+    const mergedStats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0, duplicate: 0 };
     for (const it of mergedItems) {
       if (it.verdict in mergedStats) mergedStats[it.verdict]++;
       if (it.silentNote) mergedStats.silent++;
+      if (it.duplicateInfo?.isDuplicate) mergedStats.duplicate++;
     }
     const queuePayload = {
       generatedAt: new Date().toISOString().replace("T", " ").slice(0, 19),
@@ -361,6 +458,7 @@ export async function runBatchAudit(files, config, bundle, options = {}) {
       packNames: bundle.packNames,
       disclaimer: bundle.disclaimer,
       stats: mergedStats,
+      metering: finalMetering || buildBatchMetering(null),
       items: mergedItems,
     };
     const tmpQueue = `${queuePath}.tmp`;
@@ -371,25 +469,174 @@ export async function runBatchAudit(files, config, bundle, options = {}) {
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
+    const absFile = path.resolve(file);
     if (options.onProgress) {
       options.onProgress({ index: i + 1, total: files.length, file, stage: "start" });
     }
     try {
+      const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
+      const dupCheck = checkDuplicateFile(absFile, fpIndex, {
+        timestamp: ts,
+        reusedHistory: !options.force,
+        rulesVerifiedAt: bundle.verifiedAt,
+        withVision: Boolean(options.withVision),
+      });
+
+      if (dupCheck.isDuplicate && dupCheck.canReuse && !options.force) {
+        const orig = dupCheck.original;
+        const reusedVerdict = orig.latestVerdict || orig.firstVerdict || "gray";
+        const reusedRules = Array.isArray(orig.latestRules) ? orig.latestRules : orig.firstRules || [];
+        const reusedEvidence = orig.latestEvidence || orig.firstEvidence || "";
+        const dupItem = {
+          file: absFile,
+          fileName: path.basename(absFile),
+          verdict: reusedVerdict,
+          rules: [...new Set([...reusedRules, "DUPLICATE_UPLOAD"])],
+          legalRefs: [],
+          quote: "",
+          evidence: `🔁 重复上传（第 ${dupCheck.duplicateCount} 次，SHA-256 ${dupCheck.shortHash} 与首审「${orig.firstFileName}」比特级一致，已零费用复用最新结论） ｜ ${reusedEvidence}`.slice(0, 400),
+          fixHint: "该视频与往期已审素材完全一致，请核对是否重复上传。",
+          ocrText: "",
+          asrText: "",
+          silentNote: "",
+          thumbRel: "",
+          samplingNote: `SHA-256: ${dupCheck.shortHash} ｜ 大小: ${dupCheck.sizeBytes} 字节 ｜ 零费用复用`,
+          channels: { ocr: "skipped_duplicate", asr: "skipped_duplicate", vision: "skipped_duplicate" },
+          guardTags: [`重复上传第${dupCheck.duplicateCount}次`],
+          sha256: dupCheck.sha256,
+          sizeBytes: dupCheck.sizeBytes,
+          duplicateInfo: {
+            isDuplicate: true,
+            duplicateCount: dupCheck.duplicateCount,
+            samePath: dupCheck.samePath,
+            sha256: dupCheck.sha256,
+            shortHash: dupCheck.shortHash,
+            sizeBytes: dupCheck.sizeBytes,
+            firstFile: orig.firstFile,
+            firstFileName: orig.firstFileName,
+            firstSeenAt: orig.firstSeenAt,
+            firstVerdict: orig.firstVerdict,
+            firstRules: orig.firstRules || [],
+            proofText: dupCheck.proofText,
+            shareProofText: dupCheck.shareProofText,
+          },
+          metering: {
+            durationSec: 0,
+            framesCount: 0,
+            safelisted: false,
+            skippedAsrOrLlm: true,
+            ...createEmptyUsage(),
+            costRmb: 0,
+          },
+        };
+        recordAuditFingerprint(fpIndex, {
+          file: absFile,
+          sha256: dupCheck.sha256,
+          sizeBytes: dupCheck.sizeBytes,
+          verdict: dupItem.verdict,
+          rules: dupItem.rules,
+          evidence: dupItem.evidence,
+          timestamp: ts,
+          type: "duplicate_reused",
+          updateLatest: false,
+        });
+        saveFingerprintIndex(outputDir, fpIndex);
+
+        results.push(dupItem);
+        stats[dupItem.verdict] = (stats[dupItem.verdict] || 0) + 1;
+        stats.duplicate++;
+        skippedAsrOrLlmCount++;
+
+        fs.appendFileSync(
+          ledgerPath,
+          [
+            ts,
+            verdictToZh(dupItem.verdict),
+            sanitizeTsvCell(dupItem.rules.join(",")),
+            sanitizeTsvCell(dupItem.evidence),
+            sanitizeTsvCell(dupItem.file),
+            sanitizeTsvCell(`重复上传#${dupCheck.duplicateCount} SHA256:${dupCheck.shortHash} 原件:${orig.firstFileName}`),
+          ].join("\t") + "\n",
+          "utf8"
+        );
+        existingMap.set(absFile, { id: `item_${Date.now()}_${i + 1}`, ...dupItem });
+        persistQueue();
+
+        if (options.onProgress) {
+          options.onProgress({ index: i + 1, total: files.length, file, stage: "done", result: dupItem });
+        }
+        continue;
+      }
+
       const r = await auditSingleVideo(file, config, bundle, {
         thumbsDir,
         withVision: options.withVision,
         markSilent: options.markSilent,
         ignoreSafelist: options.ignoreSafelist,
+        onUsage: (entry) => recordUsage(batchUsage, entry),
+        onAsrSeconds: (sec) => { batchUsage.asrDurationSec += sec; },
       });
+      r.sha256 = dupCheck.sha256;
+      r.sizeBytes = dupCheck.sizeBytes;
+      if (dupCheck.isDuplicate) {
+        const orig = dupCheck.original;
+        r.duplicateInfo = {
+          isDuplicate: true,
+          duplicateCount: dupCheck.duplicateCount,
+          samePath: dupCheck.samePath,
+          sha256: dupCheck.sha256,
+          shortHash: dupCheck.shortHash,
+          sizeBytes: dupCheck.sizeBytes,
+          firstFile: orig.firstFile,
+          firstFileName: orig.firstFileName,
+          firstSeenAt: orig.firstSeenAt,
+          firstVerdict: orig.firstVerdict,
+          firstRules: orig.firstRules || [],
+          proofText: dupCheck.proofText,
+          shareProofText: dupCheck.shareProofText,
+        };
+        if (!r.rules.includes("DUPLICATE_UPLOAD")) r.rules.push("DUPLICATE_UPLOAD");
+        stats.duplicate++;
+      }
+
+      recordAuditFingerprint(fpIndex, {
+        file: absFile,
+        sha256: dupCheck.sha256,
+        sizeBytes: dupCheck.sizeBytes,
+        verdict: r.verdict,
+        rules: r.rules,
+        evidence: r.evidence,
+        rulesVerifiedAt: bundle.verifiedAt,
+        withVision: Boolean(options.withVision) && r.channels?.vision === "completed",
+        timestamp: ts,
+        type: dupCheck.isDuplicate ? "duplicate_reaudited" : "initial",
+      });
+      saveFingerprintIndex(outputDir, fpIndex);
+
       results.push(r);
       stats[r.verdict] = (stats[r.verdict] || 0) + 1;
       if (r.silentNote) stats.silent++;
+      if (r.metering) {
+        totalDurationSec += Number(r.metering.durationSec || 0);
+        totalFrames += Number(r.metering.framesCount || 0);
+        if (r.metering.safelisted) safelistHits++;
+        if (r.metering.skippedAsrOrLlm) skippedAsrOrLlmCount++;
+      }
 
-      const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
       fs.appendFileSync(
         ledgerPath,
-        [ts, verdictToZh(r.verdict), sanitizeTsvCell(r.rules.join(",")), sanitizeTsvCell(r.evidence), sanitizeTsvCell(r.file), ""].join("\t") +
-          "\n",
+        [
+          ts,
+          verdictToZh(r.verdict),
+          sanitizeTsvCell(r.rules.join(",")),
+          sanitizeTsvCell(r.evidence),
+          sanitizeTsvCell(r.file),
+          sanitizeTsvCell(
+            dupCheck.isDuplicate
+              ? `重审#${dupCheck.duplicateCount} SHA256:${dupCheck.shortHash}`
+              : `SHA256:${dupCheck.shortHash}`
+          ),
+        ].join("\t") + "\n",
         "utf8"
       );
 
@@ -427,7 +674,8 @@ export async function runBatchAudit(files, config, bundle, options = {}) {
     }
   }
 
-  const finalQueue = persistQueue();
+  const finalMetering = buildBatchMetering(Date.now() - startedAtMs);
+  const finalQueue = persistQueue(finalMetering);
   return {
     outputDir,
     ledgerPath,
@@ -436,5 +684,6 @@ export async function runBatchAudit(files, config, bundle, options = {}) {
     results,
     allItems: finalQueue.items,
     allStats: finalQueue.stats,
+    metering: finalMetering,
   };
 }

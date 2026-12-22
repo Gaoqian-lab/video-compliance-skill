@@ -37,7 +37,26 @@ function assertStrictOfflineOllama(config) {
   }
 }
 
-export async function callTextLLM(config, systemPrompt, userPrompt) {
+function isFiniteNonNeg(v) {
+  return v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) && Number(v) >= 0;
+}
+
+function emitUsage(onUsage, channel, model, rawPrompt, rawCompletion) {
+  if (typeof onUsage !== "function") return;
+  const hasPrompt = isFiniteNonNeg(rawPrompt);
+  const hasComp = isFiniteNonNeg(rawCompletion);
+  const reported = hasPrompt && hasComp;
+  onUsage({
+    channel,
+    model: String(model || ""),
+    promptTokens: hasPrompt ? Number(rawPrompt) : 0,
+    completionTokens: hasComp ? Number(rawCompletion) : 0,
+    reported,
+  });
+}
+
+export async function callTextLLM(config, systemPrompt, userPrompt, options = {}) {
+  const onUsage = options?.onUsage;
   if (config.mode === "strict" || config.providers.llm.type === "ollama") {
     assertStrictOfflineOllama(config);
     const base = config.providers.ollama.baseUrl.replace(/\/$/, "");
@@ -59,6 +78,7 @@ export async function callTextLLM(config, systemPrompt, userPrompt) {
     });
     if (!res.ok) throw new Error(`Ollama text error ${res.status}`);
     const data = await res.json();
+    emitUsage(onUsage, "llm", config.providers.ollama.textModel, data?.prompt_eval_count, data?.eval_count);
     const parsed = parseJsonLoose(data?.message?.content || "");
     if (!parsed) throw new Error("Ollama text returned non-JSON output");
     return parsed;
@@ -88,16 +108,17 @@ export async function callTextLLM(config, systemPrompt, userPrompt) {
     }),
   });
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`LLM API ${res.status}: ${errText.slice(0, 120)}`);
+    throw new Error(`LLM API 请求失败 (HTTP ${res.status})`);
   }
   const data = await res.json();
+  emitUsage(onUsage, "llm", llm.model, data?.usage?.prompt_tokens, data?.usage?.completion_tokens);
   const parsed = parseJsonLoose(data?.choices?.[0]?.message?.content || "");
   if (!parsed) throw new Error("LLM API returned non-JSON output");
   return parsed;
 }
 
-export async function callVisionModel(config, prompt, framePaths) {
+export async function callVisionModel(config, prompt, framePaths, options = {}) {
+  const onUsage = options?.onUsage;
   if (!framePaths || framePaths.length === 0) return null;
   const b64List = framePaths.map((p) => fs.readFileSync(p).toString("base64"));
 
@@ -118,6 +139,7 @@ export async function callVisionModel(config, prompt, framePaths) {
     });
     if (!res.ok) throw new Error(`Ollama vision error ${res.status}`);
     const data = await res.json();
+    emitUsage(onUsage, "vision", config.providers.ollama.visionModel, data?.prompt_eval_count, data?.eval_count);
     const parsed = parseJsonLoose(data?.message?.content || "");
     if (!parsed) throw new Error("Ollama vision returned non-JSON output");
     return parsed;
@@ -152,10 +174,10 @@ export async function callVisionModel(config, prompt, framePaths) {
     }),
   });
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Vision API ${res.status}: ${errText.slice(0, 120)}`);
+    throw new Error(`Vision API 请求失败 (HTTP ${res.status})`);
   }
   const data = await res.json();
+  emitUsage(onUsage, "vision", vis.model, data?.usage?.prompt_tokens, data?.usage?.completion_tokens);
   const parsed = parseJsonLoose(data?.choices?.[0]?.message?.content || "");
   if (!parsed) throw new Error("Vision API returned non-JSON output");
   return parsed;
@@ -250,8 +272,7 @@ export async function transcribeAudio(config, wavPath) {
       body: form,
     });
     if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      return { status: "failed", text: "", engine: "api-error", error: `ASR ${res.status}: ${errText.slice(0, 120)}` };
+      return { status: "failed", text: "", engine: "api-error", error: `ASR 请求失败 (HTTP ${res.status})` };
     }
     const data = await res.json();
     const fullText = String(data?.text || "").trim();

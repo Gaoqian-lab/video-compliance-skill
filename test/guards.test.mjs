@@ -10,11 +10,14 @@ import {
   mergeChannelVerdicts,
 } from "../src/guards.mjs";
 import { isolateSingleFile, runBatchIsolation } from "../src/isolate.mjs";
-import { assertSafePackId, loadRulesBundle, parseEnvValue, DEFAULT_CONFIG } from "../src/config.mjs";
+import { assertSafePackId, loadConfig, loadRulesBundle, parseEnvValue, DEFAULT_CONFIG } from "../src/config.mjs";
 import { getManagedBinDir, getPinnedAssetInfo, resolveFfmpegBins } from "../src/ffmpeg-bootstrap.mjs";
+import { canReuseFingerprint, checkDuplicateFile, loadFingerprintIndex, recordAuditFingerprint, saveFingerprintIndex } from "../src/fingerprint.mjs";
+import { calculateCostRmb, compareElapsedTime, estimateBatchPlan, estimateNativeTokens, formatPostAuditSummary, formatPreAuditSummary, resolvePricing } from "../src/metering.mjs";
 import { finalizeNativeBatch } from "../src/native.mjs";
 import { transcribeAudio } from "../src/providers/index.mjs";
 import { startReviewServer } from "../src/review-server.mjs";
+import { readWatchLog, scanDirectoryDiff } from "../src/watch.mjs";
 
 const KEYWORDS = {
   R2: ["杀菌", "抑菌", "消毒"],
@@ -285,4 +288,218 @@ test("ffmpeg bootstrap supports all 5 pinned OS/arch targets and rejects unsuppo
   assert.equal(getPinnedAssetInfo("freebsd", "riscv64"), null);
   const info = resolveFfmpegBins();
   assert.equal(info.managedBinDir, getManagedBinDir());
+});
+
+test("metering calculates 3-mode estimates, API cost, and >5% time-variance explanations", () => {
+  const litePlan = estimateBatchPlan([{ duration: 30 }, { duration: 45 }], { ...DEFAULT_CONFIG, mode: "lite" }, { probeDuration: false });
+  assert.equal(litePlan.totalDurationSec, 75);
+  assert.equal(litePlan.totalFrames, 12);
+  assert.ok(litePlan.estCostRmb > 0);
+  assert.ok(litePlan.estSeconds > 0);
+  assert.ok(formatPreAuditSummary(litePlan).includes("审前预估质检耗时"));
+
+  const nativePlan = estimateBatchPlan(
+    [{ duration: 20 }],
+    { ...DEFAULT_CONFIG, mode: "native", pricing: { ...DEFAULT_CONFIG.pricing, nativePointsPer10kTokens: 10 } },
+    { probeDuration: false }
+  );
+  assert.ok(nativePlan.estTotalTokens > 0);
+  assert.ok(nativePlan.estNativePoints > 0);
+
+  const strictPlan = estimateBatchPlan([{ duration: 20 }], { ...DEFAULT_CONFIG, mode: "strict" }, { probeDuration: false });
+  assert.equal(strictPlan.estCostRmb, 0);
+
+  const cost = calculateCostRmb({
+    mode: "lite",
+    llmPromptTokens: 500000,
+    llmCompletionTokens: 100000,
+    visionPromptTokens: 0,
+    visionCompletionTokens: 0,
+    pricing: { llm: { inputPerMillion: 2, outputPerMillion: 8 }, vision: { inputPerMillion: 3, outputPerMillion: 9 }, asrPerMinute: 0 },
+  });
+  assert.equal(cost, 1.8);
+
+  const okTiming = compareElapsedTime({ estSeconds: 100, actualSeconds: 103, context: { mode: "lite", count: 5 } });
+  assert.equal(okTiming.exceedsThreshold, false);
+  assert.equal(okTiming.explanation, "");
+
+  const slowTiming = compareElapsedTime({
+    estSeconds: 20,
+    actualSeconds: 30,
+    context: { mode: "lite", count: 2, withVision: true, errorCount: 1 },
+  });
+  assert.equal(slowTiming.exceedsThreshold, true);
+  assert.equal(slowTiming.deltaPct, 50);
+  assert.ok(slowTiming.explanation.includes("--with-vision"));
+  assert.ok(slowTiming.explanation.includes("1 条素材触发报错"));
+
+  const summary = formatPostAuditSummary({
+    mode: "lite",
+    totalDurationSec: 75,
+    totalTokens: 12000,
+    llmPromptTokens: 4000,
+    llmCompletionTokens: 1000,
+    visionPromptTokens: 6000,
+    visionCompletionTokens: 1000,
+    costRmb: 0.04,
+    unreportedCalls: 0,
+    timing: slowTiming,
+  });
+  assert.ok(summary.includes("超 5% 原因说明"));
+});
+
+test("SHA-256 fingerprint catches renamed/moved duplicate video uploads with ironclad proof", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vc-fp-"));
+  try {
+    const outDir = path.join(tmp, "out");
+    const origFile = path.join(tmp, "周一实拍01.mp4");
+    const renamedFile = path.join(tmp, "周四新拍爆款.mp4");
+    const payload = Buffer.from("fake-mp4-binary-stream-identical-content-1234567890");
+    fs.writeFileSync(origFile, payload);
+    fs.writeFileSync(renamedFile, payload);
+
+    const idx = loadFingerprintIndex(outDir);
+    const first = checkDuplicateFile(origFile, idx);
+    assert.equal(first.isDuplicate, false);
+    recordAuditFingerprint(idx, {
+      file: origFile,
+      sha256: first.sha256,
+      sizeBytes: first.sizeBytes,
+      verdict: "violation",
+      rules: ["R3"],
+      evidence: "命中极限词",
+      timestamp: "2026-12-20 10:00:00",
+    });
+    saveFingerprintIndex(outDir, idx);
+
+    const reloaded = loadFingerprintIndex(outDir);
+    const dup = checkDuplicateFile(renamedFile, reloaded);
+    assert.equal(dup.isDuplicate, true);
+    assert.equal(dup.samePath, false);
+    assert.equal(dup.duplicateCount, 2);
+    assert.equal(dup.sha256, first.sha256);
+    assert.ok(dup.proofText.includes("周一实拍01.mp4"));
+    assert.ok(dup.proofText.includes("周四新拍爆款.mp4"));
+    assert.ok(dup.proofText.includes("SHA-256 完全一致"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("folder snapshot diff logs additions, duplicate uploads, and removals to folder-watch.jsonl", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vc-watch-"));
+  try {
+    const watchDir = path.join(tmp, "inbox");
+    const outDir = path.join(tmp, "out");
+    fs.mkdirSync(watchDir, { recursive: true });
+
+    const v1 = path.join(watchDir, "a.mp4");
+    fs.writeFileSync(v1, Buffer.from("video-content-alpha"));
+    // Seed fingerprint index for v1
+    const idx = loadFingerprintIndex(outDir);
+    const fp1 = checkDuplicateFile(v1, idx);
+    recordAuditFingerprint(idx, { file: v1, sha256: fp1.sha256, sizeBytes: fp1.sizeBytes, verdict: "pass", rules: ["NO_SUBTITLE"] });
+    saveFingerprintIndex(outDir, idx);
+
+    // Baseline snapshot
+    const d1 = scanDirectoryDiff(watchDir, outDir);
+    assert.equal(d1.fileCount, 1);
+
+    // Employee copies v1 under a new name, adds a genuinely new file, and deletes v1
+    fs.writeFileSync(path.join(watchDir, "a-renamed.mp4"), Buffer.from("video-content-alpha"));
+    fs.writeFileSync(path.join(watchDir, "b-new.mp4"), Buffer.from("video-content-beta"));
+    fs.unlinkSync(v1);
+
+    const d2 = scanDirectoryDiff(watchDir, outDir);
+    const types = d2.events.map((e) => e.event).sort();
+    assert.deepEqual(types, ["added", "duplicate_upload", "removed"]);
+
+    const log = readWatchLog(outDir);
+    assert.ok(log.total >= 4);
+    assert.ok(log.events.some((e) => e.event === "duplicate_upload" && e.proofText.includes("SHA-256 完全一致")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("review server exposes ledger path, history search /api/ledger, and /api/watch-log", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vc-rev-v3-"));
+  const cfgPath = path.join(tmp, "compliance.config.json");
+  fs.writeFileSync(cfgPath, JSON.stringify(DEFAULT_CONFIG), "utf8");
+  fs.writeFileSync(
+    path.join(tmp, "audit-ledger.tsv"),
+    "审核时间\t结论\t命中规则\t判定说明\t文件路径\t备注\n2026-12-20 10:00:00\t违规\tR3\t命中极限词\t/tmp/old-clip.mp4\tSHA256:abcdef123456\n",
+    "utf8"
+  );
+  fs.writeFileSync(path.join(tmp, "review-queue.json"), JSON.stringify({ items: [], stats: {} }), "utf8");
+  const { server, token } = startReviewServer({ outputDir: tmp, port: 0, configPath: cfgPath });
+  try {
+    await new Promise((r) => server.once("listening", r));
+    const port = server.address().port;
+
+    const qRes = await fetch(`http://127.0.0.1:${port}/api/queue`, { headers: { "x-vcg-token": token } });
+    assert.equal(qRes.status, 200);
+    const qJson = await qRes.json();
+    assert.ok(qJson.paths.ledgerPath.endsWith("audit-ledger.tsv"));
+    assert.ok(qJson.paths.fingerprintPath.endsWith("fingerprint-index.json"));
+
+    const lRes = await fetch(`http://127.0.0.1:${port}/api/ledger?q=old-clip`, { headers: { "x-vcg-token": token } });
+    assert.equal(lRes.status, 200);
+    const lJson = await lRes.json();
+    assert.equal(lJson.total, 1);
+    assert.equal(lJson.rows[0].rules, "R3");
+
+    const wRes = await fetch(`http://127.0.0.1:${port}/api/watch-log`, { headers: { "x-vcg-token": token } });
+    assert.equal(wRes.status, 200);
+    const wJson = await wRes.json();
+    assert.ok(wJson.logPath.endsWith("folder-watch.jsonl"));
+  } finally {
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v0.3.0 security & edge regressions: invalid mode, raw >5% threshold, zero points, reuse gate, count >50", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vc-reg-"));
+  try {
+    // 1. Invalid mode in config must throw
+    const badCfg = path.join(tmp, "bad.json");
+    fs.writeFileSync(badCfg, JSON.stringify({ mode: "unknown-cloud" }), "utf8");
+    assert.throws(() => loadConfig(badCfg), /无效/);
+
+    // 2. Raw +5.04% exceeds 5% threshold even though rounded display is 5.0%
+    const t504 = compareElapsedTime({ estSeconds: 1000, actualSeconds: 1050.4, context: { mode: "lite", count: 10 } });
+    assert.equal(t504.exceedsThreshold, true);
+    assert.ok(t504.explanation.length > 0);
+
+    // 3. Zero nativePointsPer10kTokens returns 0 (not null)
+    const zeroNat = estimateNativeTokens({ videoCount: 1, totalFrames: 6, pricing: resolvePricing({ pricing: { nativePointsPer10kTokens: 0 } }) });
+    assert.equal(zeroNat.estNativePoints, 0);
+
+    // 4. Disabled vision plans 0 frames even with --with-vision
+    const noVisPlan = estimateBatchPlan(
+      [{ duration: 30 }],
+      { ...DEFAULT_CONFIG, mode: "lite", providers: { ...DEFAULT_CONFIG.providers, vision: { enabled: false } } },
+      { probeDuration: false, withVision: true }
+    );
+    assert.equal(noVisPlan.totalFrames, 0);
+
+    // 5. Fingerprint reuse blocks vision/rule upgrade bypass and increments past 50
+    const f = path.join(tmp, "sample.mp4");
+    fs.writeFileSync(f, Buffer.from("sample-binary-payload"));
+    const idx = { byHash: {} };
+    const fp = checkDuplicateFile(f, idx);
+    recordAuditFingerprint(idx, { file: f, sha256: fp.sha256, sizeBytes: fp.sizeBytes, verdict: "pass", rules: ["NO_SUBTITLE"], rulesVerifiedAt: "2026-12-21", withVision: false });
+    assert.equal(canReuseFingerprint(idx.byHash[fp.sha256], { rulesVerifiedAt: "2026-12-21", withVision: false }), true);
+    assert.equal(canReuseFingerprint(idx.byHash[fp.sha256], { rulesVerifiedAt: "2026-12-21", withVision: true }), false);
+    assert.equal(canReuseFingerprint(idx.byHash[fp.sha256], { rulesVerifiedAt: "2026-12-25", withVision: false }), false);
+
+    for (let i = 0; i < 52; i++) {
+      recordAuditFingerprint(idx, { file: f, sha256: fp.sha256, sizeBytes: fp.sizeBytes, verdict: "pass", updateLatest: false });
+    }
+    const nextDup = checkDuplicateFile(f, idx, { rulesVerifiedAt: "2026-12-21", withVision: false });
+    assert.equal(nextDup.duplicateCount, 54);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

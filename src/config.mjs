@@ -59,6 +59,14 @@ export const DEFAULT_CONFIG = {
     host: "127.0.0.1",
     port: 8911,
   },
+  pricing: {
+    currency: "CNY",
+    llm: { inputPerMillion: 2.0, outputPerMillion: 8.0 },
+    vision: { inputPerMillion: 3.0, outputPerMillion: 9.0 },
+    asrPerMinute: 0.0,
+    nativePointsPer10kTokens: null,
+    tokensPerImage: 765,
+  },
 };
 
 const SAFE_PACK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -130,7 +138,11 @@ export function loadConfig(configPath) {
   for (const p of candidates) {
     if (fs.existsSync(p)) {
       const userCfg = JSON.parse(fs.readFileSync(p, "utf8"));
-      return { config: deepMerge(DEFAULT_CONFIG, userCfg), configPath: p };
+      const merged = deepMerge(DEFAULT_CONFIG, userCfg);
+      if (!VALID_MODES.includes(merged.mode)) {
+        throw new Error(`配置文件 ${p} 中的 mode "${merged.mode}" 无效，可选值: ${VALID_MODES.join(" | ")}`);
+      }
+      return { config: merged, configPath: p };
     }
   }
   return { config: structuredClone(DEFAULT_CONFIG), configPath: null };

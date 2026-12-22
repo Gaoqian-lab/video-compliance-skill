@@ -2,8 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ensureLedgerHeader, verdictToZh } from "./engine.mjs";
+import {
+  buildDuplicateProofText,
+  checkDuplicateFile,
+  computeFileSha256,
+  loadFingerprintIndex,
+  recordAuditFingerprint,
+  saveFingerprintIndex,
+} from "./fingerprint.mjs";
 import { applyMechanicalGuards, checkSilentFinishedVideo, mergeChannelVerdicts } from "./guards.mjs";
 import { detectAudioVolume, extractAudioWav, extractKeyframes } from "./media.mjs";
+import { compareElapsedTime, estimateNativeTokens, resolvePricing } from "./metering.mjs";
 import { hasLocalWhisper, transcribeAudio } from "./providers/index.mjs";
 import { generateStaticHtmlReport } from "./report-html.mjs";
 
@@ -23,13 +32,56 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
   fs.mkdirSync(thumbsDir, { recursive: true });
 
   const batchId = `batch_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  const startedAtMs = Date.now();
   const localWhisperReady = hasLocalWhisper(config.providers?.asr);
+  const fpIndex = loadFingerprintIndex(outputDir);
   const items = [];
 
   for (let i = 0; i < files.length; i++) {
     const absPath = path.resolve(files[i]);
     const baseStem = path.basename(absPath, path.extname(absPath)).replace(/[^\w\u4e00-\u9fa5-]/g, "_");
     const itemId = `native_${i + 1}_${baseStem}`;
+    const dupCheck = checkDuplicateFile(absPath, fpIndex, {
+      reusedHistory: !options.force,
+      rulesVerifiedAt: bundle.verifiedAt,
+      withVision: Boolean(options.withVision),
+    });
+
+    if (dupCheck.isDuplicate && dupCheck.canReuse && !options.force) {
+      const orig = dupCheck.original;
+      items.push({
+        id: itemId,
+        file: absPath,
+        fileName: path.basename(absPath),
+        safelisted: false,
+        sha256: dupCheck.sha256,
+        sizeBytes: dupCheck.sizeBytes,
+        duplicateInfo: {
+          isDuplicate: true,
+          duplicateCount: dupCheck.duplicateCount,
+          samePath: dupCheck.samePath,
+          sha256: dupCheck.sha256,
+          shortHash: dupCheck.shortHash,
+          sizeBytes: dupCheck.sizeBytes,
+          firstFile: orig.firstFile,
+          firstFileName: orig.firstFileName,
+          firstSeenAt: orig.firstSeenAt,
+          firstVerdict: orig.latestVerdict || orig.firstVerdict,
+          firstRules: Array.isArray(orig.latestRules) ? orig.latestRules : orig.firstRules || [],
+          proofText: dupCheck.proofText,
+          shareProofText: dupCheck.shareProofText,
+        },
+        frameStatus: "skipped_duplicate",
+        frames: [],
+        thumbRel: "",
+        audioStatus: "skipped_duplicate",
+        silentNote: "",
+        asrStatus: "skipped_duplicate",
+        asrText: "",
+        duration: 0,
+      });
+      continue;
+    }
 
     if (!options.ignoreSafelist && bundle.safelist.has(absPath)) {
       items.push({
@@ -37,6 +89,8 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
         file: absPath,
         fileName: path.basename(absPath),
         safelisted: true,
+        sha256: dupCheck.sha256,
+        sizeBytes: dupCheck.sizeBytes,
         frameStatus: "skipped_safelist",
         frames: [],
         thumbRel: "",
@@ -103,6 +157,24 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
       file: absPath,
       fileName: path.basename(absPath),
       safelisted: false,
+      sha256: dupCheck.sha256,
+      sizeBytes: dupCheck.sizeBytes,
+      duplicateInfo: dupCheck.isDuplicate
+        ? {
+            isDuplicate: true,
+            duplicateCount: dupCheck.duplicateCount,
+            samePath: dupCheck.samePath,
+            sha256: dupCheck.sha256,
+            shortHash: dupCheck.shortHash,
+            sizeBytes: dupCheck.sizeBytes,
+            firstFile: dupCheck.original.firstFile,
+            firstFileName: dupCheck.original.firstFileName,
+            firstSeenAt: dupCheck.original.firstSeenAt,
+            firstVerdict: dupCheck.original.firstVerdict,
+            firstRules: dupCheck.original.firstRules || [],
+            proofText: dupCheck.proofText,
+          }
+        : null,
       duration: Number(duration.toFixed(1)),
       frameStatus,
       frames: frames.map((f) => f.path),
@@ -114,14 +186,35 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
     });
   }
 
+  const activeItems = items.filter((it) => !it.safelisted && it.frameStatus !== "skipped_duplicate");
+  const totalDurationSec = +activeItems.reduce((s, it) => s + Number(it.duration || 0), 0).toFixed(1);
+  const totalFrames = activeItems.reduce((s, it) => s + (Array.isArray(it.frames) ? it.frames.length : 0), 0);
+  const pricing = resolvePricing(config);
+  const nativeEst = estimateNativeTokens({ videoCount: activeItems.length, totalFrames, pricing });
+  const estSeconds =
+    Number(options.plan?.estSeconds || 0) ||
+    (activeItems.length === 0 ? 0 : +Math.max(1, activeItems.length * 8).toFixed(1));
+  const prepareMetering = {
+    mode: "native",
+    count: items.length,
+    activeCount: activeItems.length,
+    safelistHits: items.length - activeItems.length,
+    totalDurationSec,
+    totalFrames,
+    estSeconds,
+    ...nativeEst,
+  };
+
   const manifestPath = path.join(outputDir, "native-prepare.json");
   const payload = {
     mode: "native",
     batchId,
+    startedAtMs,
     generatedAt: new Date().toISOString().replace("T", " ").slice(0, 19),
     rulesVerifiedAt: bundle.verifiedAt,
     packNames: bundle.packNames,
     disclaimer: bundle.disclaimer,
+    metering: prepareMetering,
     rulesSummary: bundle.rules.map((r) => ({
       id: r.id,
       name: r.name,
@@ -135,7 +228,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
   const tmpManifest = `${manifestPath}.tmp`;
   fs.writeFileSync(tmpManifest, JSON.stringify(payload, null, 2), "utf8");
   fs.renameSync(tmpManifest, manifestPath);
-  return { outputDir, manifestPath, batchId, items };
+  return { outputDir, manifestPath, batchId, items, metering: prepareMetering };
 }
 
 /**
@@ -169,7 +262,8 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
   }
 
   const rawItems = Array.isArray(judgmentsInput) ? judgmentsInput : judgmentsInput?.items || [];
-  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+  const autoSkippedItems = manifest.items.filter((it) => it.safelisted || it.frameStatus === "skipped_duplicate");
+  if (!Array.isArray(rawItems) || (rawItems.length === 0 && autoSkippedItems.length === 0)) {
     throw new Error("判罚 JSON 中未包含任何 items 条目。");
   }
 
@@ -193,6 +287,25 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
     seenManifestIds.add(prep.id);
     boundPairs.push({ raw, prep });
   }
+  // Auto-include any skipped_duplicate or safelisted items not explicitly echoed back by the host model
+  for (const skipped of autoSkippedItems) {
+    if (!seenManifestIds.has(skipped.id)) {
+      seenManifestIds.add(skipped.id);
+      boundPairs.push({ raw: {}, prep: skipped });
+    }
+  }
+  // P0-2 Fix: Re-verify file existence & SHA-256 on disk before committing so swapped/missing files never receive stale judgments
+  for (const { prep } of boundPairs) {
+    if (prep.sha256 && prep.file) {
+      if (!fs.existsSync(prep.file)) {
+        throw new Error(`素材 ${path.basename(prep.file)} 在 prepare 后已消失，已拒绝写入旧判罚，请重新 prepare。`);
+      }
+      const currentFp = computeFileSha256(prep.file);
+      if (currentFp.sha256 !== prep.sha256) {
+        throw new Error(`素材 ${path.basename(prep.file)} 在 prepare 后被修改或替换（SHA-256 变化），已拒绝写入旧判罚，请重新 prepare。`);
+      }
+    }
+  }
 
   fs.mkdirSync(outputDir, { recursive: true });
   ensureLedgerHeader(ledgerPath);
@@ -209,14 +322,93 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
 
   const results = [];
   const ledgerRows = [];
-  const stats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0 };
+  const stats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0, duplicate: 0 };
   const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
+  const fpIndex = loadFingerprintIndex(outputDir);
 
   for (let i = 0; i < boundPairs.length; i++) {
     const { raw, prep } = boundPairs[i];
     // Always trust the canonical manifest file path, never an arbitrary unverified raw.file
     const absFile = path.resolve(prep.file);
     const fileName = path.basename(absFile);
+
+    if (prep.frameStatus === "skipped_duplicate" && prep.duplicateInfo?.isDuplicate) {
+      const d = prep.duplicateInfo;
+      const liveEntry = fpIndex.byHash?.[d.sha256];
+      const liveVerdict = liveEntry?.latestVerdict || d.firstVerdict || "gray";
+      const liveRules = Array.isArray(liveEntry?.latestRules) ? liveEntry.latestRules : d.firstRules || [];
+      const refreshedProof = liveEntry
+        ? buildDuplicateProofText({
+            currentFile: absFile,
+            currentTime: ts,
+            original: liveEntry,
+            sha256: d.sha256,
+            sizeBytes: d.sizeBytes,
+            duplicateCount: d.duplicateCount,
+            reusedHistory: true,
+            redactPaths: false,
+          })
+        : d.proofText;
+      const refreshedShareProof = liveEntry
+        ? buildDuplicateProofText({
+            currentFile: absFile,
+            currentTime: ts,
+            original: liveEntry,
+            sha256: d.sha256,
+            sizeBytes: d.sizeBytes,
+            duplicateCount: d.duplicateCount,
+            reusedHistory: true,
+            redactPaths: true,
+          })
+        : d.shareProofText;
+      const refreshedDupInfo = { ...d, proofText: refreshedProof, shareProofText: refreshedShareProof };
+      const dupItem = {
+        id: `item_${Date.now()}_${i + 1}`,
+        file: absFile,
+        fileName,
+        verdict: liveVerdict,
+        rules: [...new Set([...liveRules, "DUPLICATE_UPLOAD"])],
+        legalRefs: [],
+        quote: "",
+        evidence: `🔁 重复上传（第 ${d.duplicateCount} 次，SHA-256 ${d.shortHash} 与首审「${d.firstFileName}」比特级一致，已零积分复用最新结论）`,
+        fixHint: "该视频与往期已审素材完全一致，请核对是否重复上传。",
+        ocrText: "",
+        asrText: "",
+        silentNote: "",
+        thumbRel: "",
+        samplingNote: `SHA-256: ${d.shortHash} ｜ 大小: ${d.sizeBytes} 字节 ｜ 零积分复用`,
+        guardTags: [`重复上传第${d.duplicateCount}次`],
+        sha256: d.sha256,
+        sizeBytes: d.sizeBytes,
+        duplicateInfo: refreshedDupInfo,
+      };
+      results.push(dupItem);
+      stats[dupItem.verdict] = (stats[dupItem.verdict] || 0) + 1;
+      stats.duplicate++;
+      existingMap.set(absFile, dupItem);
+      recordAuditFingerprint(fpIndex, {
+        file: absFile,
+        sha256: d.sha256,
+        sizeBytes: d.sizeBytes,
+        verdict: dupItem.verdict,
+        rules: dupItem.rules,
+        evidence: dupItem.evidence,
+        timestamp: ts,
+        type: "duplicate_reused",
+        updateLatest: false,
+      });
+      ledgerRows.push(
+        [
+          ts,
+          verdictToZh(dupItem.verdict),
+          sanitizeTsvCell(dupItem.rules.join(",")),
+          sanitizeTsvCell(dupItem.evidence),
+          sanitizeTsvCell(absFile),
+          sanitizeTsvCell(`重复上传#${d.duplicateCount} SHA256:${d.shortHash} 原件:${d.firstFileName}`),
+        ].join("\t")
+      );
+      continue;
+    }
 
     if (prep.safelisted) {
       const safeItem = {
@@ -328,24 +520,74 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
       thumbRel: prep.thumbRel || "",
       samplingNote: prep.frames ? `抽样 ${prep.frames.length} 帧 / 时长 ${prep.duration || 0}s` : "",
       guardTags: guarded.guardTags,
+      sha256: prep.sha256 || "",
+      sizeBytes: prep.sizeBytes || 0,
+      duplicateInfo: prep.duplicateInfo || null,
     };
+
+    if (prep.sha256) {
+      recordAuditFingerprint(fpIndex, {
+        file: absFile,
+        sha256: prep.sha256,
+        sizeBytes: prep.sizeBytes || 0,
+        verdict: item.verdict,
+        rules: item.rules,
+        evidence: item.evidence,
+        rulesVerifiedAt: bundle.verifiedAt,
+        withVision: visEnabled,
+        timestamp: ts,
+        type: prep.duplicateInfo?.isDuplicate ? "duplicate_reaudited" : "initial",
+      });
+    }
 
     results.push(item);
     stats[item.verdict] = (stats[item.verdict] || 0) + 1;
     if (silentNote) stats.silent++;
+    if (item.duplicateInfo?.isDuplicate) stats.duplicate++;
     existingMap.set(absFile, item);
     ledgerRows.push(
-      [ts, verdictToZh(item.verdict), sanitizeTsvCell(item.rules.join(",")), sanitizeTsvCell(item.evidence), sanitizeTsvCell(absFile), ""].join("\t")
+      [
+        ts,
+        verdictToZh(item.verdict),
+        sanitizeTsvCell(item.rules.join(",")),
+        sanitizeTsvCell(item.evidence),
+        sanitizeTsvCell(absFile),
+        prep.sha256 ? `SHA256:${prep.sha256.slice(0, 12)}` : "",
+      ].join("\t")
     );
   }
 
+  saveFingerprintIndex(outputDir, fpIndex);
+
   // Commit queue + report + ledger together after full validation
   const allItems = [...existingMap.values()];
-  const allStats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0 };
+  const allStats = { pass: 0, gray: 0, violation: 0, error: 0, silent: 0, duplicate: 0 };
   for (const it of allItems) {
     if (it.verdict in allStats) allStats[it.verdict]++;
     if (it.silentNote) allStats.silent++;
+    if (it.duplicateInfo?.isDuplicate) allStats.duplicate++;
   }
+
+  const prepMetering = manifest.metering || null;
+  const elapsedSec =
+    typeof manifest.startedAtMs === "number" && manifest.startedAtMs > 0
+      ? Math.max(0.01, (Date.now() - manifest.startedAtMs) / 1000)
+      : null;
+  const timing =
+    prepMetering && elapsedSec !== null
+      ? compareElapsedTime({
+          estSeconds: prepMetering.estSeconds || 0,
+          actualSeconds: elapsedSec,
+          context: {
+            mode: "native",
+            count: boundPairs.length,
+            safelistHits: prepMetering.safelistHits || 0,
+            avgDurationSec: prepMetering.activeCount > 0 ? prepMetering.totalDurationSec / prepMetering.activeCount : 0,
+            includesUserWait: true,
+          },
+        })
+      : null;
+  const finalMetering = prepMetering ? { ...prepMetering, timing } : null;
 
   const queuePayload = {
     generatedAt: ts,
@@ -353,6 +595,7 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
     packNames: bundle.packNames,
     disclaimer: bundle.disclaimer,
     stats: allStats,
+    metering: finalMetering,
     items: allItems,
   };
   const tmpQ = `${queuePath}.tmp`;
@@ -368,7 +611,8 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
     bundle,
     stats: allStats,
     results: allItems,
+    metering: finalMetering,
   });
 
-  return { outputDir, ledgerPath, queuePath, htmlPath, stats, results, allStats, allItems };
+  return { outputDir, ledgerPath, queuePath, htmlPath, stats, results, allStats, allItems, metering: finalMetering };
 }

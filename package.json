@@ -1,6 +1,6 @@
 {
   "name": "video-compliance-skill",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Multimodal e-commerce short-video compliance pre-audit Agent Skill & local interactive review station (8GB RAM friendly, blind two-pass anti-hallucination engine).",
   "type": "module",
   "license": "MIT",

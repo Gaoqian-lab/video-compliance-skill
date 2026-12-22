@@ -1,5 +1,5 @@
 {
-  "mode": "lite",
+  "mode": "native",
   "region": "cn-general",
   "platform": "cn-douyin-ecommerce",
   "outputDir": "./output",

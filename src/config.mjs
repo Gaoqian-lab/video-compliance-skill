@@ -10,8 +10,10 @@ export const STANDARD_DISCLAIMER =
   "免责声明：本技能内置规则库基于公开的中国大陆相关法律法规（《广告法》《反不正当竞争法》《互联网广告管理办法》《明码标价和禁止价格欺诈规定》《直播电商监督管理办法》等）及主流平台公开规则整理，仅作投前合规参考建议，不构成法律意见或过审保证；实际判定请一律以执法机构认定、平台治理规则及社会公众舆论为准。" +
   "本技能默认按法规与明文规则严格审核，平台在实际治理过程中往往存在一定弹性，使用初期可能频繁出现“平台不管但技能判不合规/灰色”的情况，请结合实际投放人工更新规则库并基于特殊情况加白，后续同类问题即可自动放行。";
 
+export const VALID_MODES = ["native", "lite", "strict"];
+
 export const DEFAULT_CONFIG = {
-  mode: "lite", // "lite" (8GB RAM friendly, cloud API) | "strict" (offline local Ollama + whisper-cli)
+  mode: "native", // "native" (zero API key, uses host Agent/WorkBuddy) | "lite" (cloud API batch) | "strict" (offline local Ollama + whisper-cli)
   region: "cn-general",
   platform: "cn-douyin-ecommerce",
   outputDir: "./output",
@@ -224,6 +226,23 @@ export function loadRulesBundle(config) {
     isStale,
     disclaimer: STANDARD_DISCLAIMER,
   };
+}
+
+export function saveModeToConfig(newMode, targetConfigPath) {
+  if (!VALID_MODES.includes(newMode)) {
+    throw new Error(`Unsupported mode "${newMode}". Expected one of: ${VALID_MODES.join(", ")}`);
+  }
+  const cfgPath = targetConfigPath || path.resolve(process.cwd(), "compliance.config.json");
+  let cfg = structuredClone(DEFAULT_CONFIG);
+  if (fs.existsSync(cfgPath)) {
+    cfg = deepMerge(DEFAULT_CONFIG, JSON.parse(fs.readFileSync(cfgPath, "utf8")));
+  }
+  cfg.mode = newMode;
+  if (newMode === "strict") {
+    cfg.providers.asr.type = "whisper-cli";
+  }
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  return { config: cfg, configPath: cfgPath };
 }
 
 export function getUserRulesDir() {

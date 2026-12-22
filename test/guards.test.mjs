@@ -10,7 +10,8 @@ import {
   mergeChannelVerdicts,
 } from "../src/guards.mjs";
 import { isolateSingleFile, runBatchIsolation } from "../src/isolate.mjs";
-import { assertSafePackId, parseEnvValue } from "../src/config.mjs";
+import { assertSafePackId, loadRulesBundle, parseEnvValue, DEFAULT_CONFIG } from "../src/config.mjs";
+import { finalizeNativeBatch } from "../src/native.mjs";
 import { transcribeAudio } from "../src/providers/index.mjs";
 import { startReviewServer } from "../src/review-server.mjs";
 
@@ -198,8 +199,62 @@ test("review server enforces session token, loopback, CSP, and confirmed isolati
     // HTML includes strict CSP
     const rHtml = await fetch(`${base}/?token=${token}`);
     assert.ok(rHtml.headers.get("content-security-policy")?.includes("frame-ancestors 'none'"));
+
+    // Mode API requires token and switches mode cleanly
+    const cfgFile = path.join(tmp, "compliance.config.json");
+    const rMode401 = await fetch(`${base}/api/mode`);
+    assert.equal(rMode401.status, 401);
+    const rModeGet = await fetch(`${base}/api/mode`, { headers: { "x-vcg-token": token } });
+    assert.equal(rModeGet.status, 200);
+    const modeData = await rModeGet.json();
+    assert.ok(["native", "lite", "strict"].includes(modeData.mode));
+    assert.ok(modeData.readiness && typeof modeData.readiness.native === "string");
+    void cfgFile;
   } finally {
     server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("native finalizeNativeBatch applies mechanical guards and builds HTML report + ledger", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vc-native-"));
+  try {
+    const bundle = loadRulesBundle(DEFAULT_CONFIG);
+    const res = finalizeNativeBatch(
+      {
+        items: [
+          {
+            file: path.join(tmp, "sample1.mp4"),
+            ocrText: "原生木浆柔软舒适",
+            asrText: "这款纸巾特别好用",
+            verdict: "violation",
+            rules: ["R2"],
+            quote: "强效杀菌99%", // hallucinated quote -> must downgrade to gray!
+            evidence: "宣称杀菌",
+          },
+          {
+            file: path.join(tmp, "sample2.mp4"),
+            ocrText: "全网第一好用",
+            asrText: "",
+            verdict: "violation",
+            rules: ["R3"],
+            quote: "全网第一好用",
+            evidence: "极限词",
+            silentNote: "成品无声音: 无音轨",
+          },
+        ],
+      },
+      DEFAULT_CONFIG,
+      bundle,
+      { outputDir: tmp }
+    );
+    assert.equal(res.stats.gray, 1);
+    assert.equal(res.stats.violation, 1);
+    assert.equal(res.stats.silent, 1);
+    assert.equal(fs.existsSync(res.htmlPath), true);
+    assert.equal(fs.existsSync(res.ledgerPath), true);
+    assert.ok(fs.readFileSync(res.htmlPath, "utf8").includes("成品无声音"));
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

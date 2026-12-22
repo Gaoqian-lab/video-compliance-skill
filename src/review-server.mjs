@@ -2,8 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { appendSafePhrase, appendSafelist, STANDARD_DISCLAIMER } from "./config.mjs";
+import { appendSafePhrase, appendSafelist, loadConfig, saveModeToConfig, STANDARD_DISCLAIMER, VALID_MODES } from "./config.mjs";
 import { isolateSingleFile, validateSourceVideo } from "./isolate.mjs";
+import { checkFfmpeg } from "./media.mjs";
+import { checkOllamaReachable, hasLocalWhisper, resolveApiKey } from "./providers/index.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MIME_MAP = {
@@ -151,6 +153,14 @@ const REVIEW_PAGE_HTML = `<!doctype html>
     button.act { border:none; padding:7px 12px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer; color:#fff; }
     .btn-pass { background:#16a34a; } .btn-safe { background:#0284c7; } .btn-iso { background:#dc2626; } .btn-phrase { background:#7c3aed; }
     .status-msg { font-size:12px; color:#86efac; }
+    .mode-btn { padding:7px 14px; border-radius:8px; background:#1e293b; border:1px solid #475569; color:#f8fafc; cursor:pointer; font-size:13px; }
+    .modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.65); display:none; align-items:center; justify-content:center; z-index:99; padding:16px; }
+    .modal-mask.open { display:flex; }
+    .modal-box { background:#1e293b; border:1px solid #475569; border-radius:14px; max-width:680px; width:100%; padding:20px; display:flex; flex-direction:column; gap:12px; }
+    .mode-card { border:2px solid #334155; border-radius:10px; padding:12px 14px; cursor:pointer; background:#0f172a; }
+    .mode-card.active { border-color:#3b82f6; background:#172554; }
+    .mode-card h3 { margin:0 0 4px; font-size:15px; }
+    .mode-card p { margin:0; font-size:12px; color:#cbd5e1; line-height:1.5; }
   </style>
 </head>
 <body>
@@ -159,8 +169,19 @@ const REVIEW_PAGE_HTML = `<!doctype html>
       <h1>本地可视化交互审片台（MIT 开源版）</h1>
       <div class="meta-bar" id="meta">加载中...</div>
     </div>
-    <div class="meta-bar">仅限 127.0.0.1 本机访问 · 已启用会话令牌鉴权</div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button class="mode-btn" id="openModeBtn">⚙️ 切换审核模式</button>
+      <div class="meta-bar">仅限 127.0.0.1 · 会话令牌鉴权</div>
+    </div>
   </header>
+  <div class="modal-mask" id="modeModal">
+    <div class="modal-box">
+      <div class="row"><strong>⚙️ 选择默认审核模式（三档自由切换）</strong><button class="pill" id="closeModeBtn">关闭</button></div>
+      <div class="meta-bar">安全提示：网页端仅展示各模式环境就绪状态并切换默认模式，绝不在此输入或明文存储任何 API Key。</div>
+      <div id="modeList" style="display:flex;flex-direction:column;gap:10px;"></div>
+      <div class="status-msg" id="modeStatus"></div>
+    </div>
+  </div>
   <div class="disclaimer" id="disclaimer"></div>
   <div class="toolbar" id="toolbar"></div>
   <main class="grid" id="grid"></main>
@@ -296,12 +317,49 @@ const REVIEW_PAGE_HTML = `<!doctype html>
       await load();
     }
 
+    async function loadModePanel() {
+      const res = await fetch('/api/mode', { headers: authHeaders() });
+      if (!res.ok) return;
+      const info = await res.json();
+      const list = document.getElementById('modeList');
+      list.replaceChildren();
+      const defs = [
+        { id: 'native', title: '🟢 原生免配模式 (native · 推荐小白)', desc: '零 API Key 配置，直接用 WorkBuddy/AI 自带模型审核（消耗客户端积分），8GB 电脑开箱即用。', ready: info.readiness.native },
+        { id: 'lite', title: '🔵 云端 API 批量模式 (lite · 适合 20 条以上批量)', desc: '使用你自己在 .env 配置的 DeepSeek / 通义千问等 API Key 自动批跑，省客户端积分。', ready: info.readiness.lite },
+        { id: 'strict', title: '🔴 本地离线严苛模式 (strict · 零费用不出内网)', desc: '使用本机 Ollama + whisper-cli 100% 离线审核（建议 ≥16GB 内存）。', ready: info.readiness.strict },
+      ];
+      for (const d of defs) {
+        const card = el('div', 'mode-card' + (info.mode === d.id ? ' active' : ''));
+        card.appendChild(el('h3', '', d.title + (info.mode === d.id ? '  [当前已选]' : '')));
+        card.appendChild(el('p', '', d.desc + ' ｜ 环境状态：' + d.ready));
+        card.addEventListener('click', async () => {
+          const r = await fetch('/api/mode', {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ mode: d.id })
+          });
+          const out = await r.json();
+          document.getElementById('modeStatus').textContent = r.ok ? ('✅ 已切换默认模式为 ' + out.mode) : (out.error || '切换失败');
+          await loadModePanel();
+        });
+        list.appendChild(card);
+      }
+    }
+
+    document.getElementById('openModeBtn').addEventListener('click', () => {
+      document.getElementById('modeModal').classList.add('open');
+      loadModePanel();
+    });
+    document.getElementById('closeModeBtn').addEventListener('click', () => {
+      document.getElementById('modeModal').classList.remove('open');
+    });
+
     load();
   </script>
 </body>
 </html>`;
 
-export function startReviewServer({ outputDir, port = 8911 }) {
+export function startReviewServer({ outputDir, port = 8911, configPath = null }) {
   // P0-3 Fix: Always bind strictly to loopback 127.0.0.1 with per-session random token
   const host = "127.0.0.1";
   const token = crypto.randomBytes(16).toString("hex");
@@ -360,6 +418,41 @@ export function startReviewServer({ outputDir, port = 8911 }) {
 
     if (req.method === "GET" && url.pathname === "/api/queue") {
       return sendJson(res, 200, loadQueue());
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/mode") {
+      const { config } = loadConfig(configPath);
+      const hasFfmpeg = checkFfmpeg();
+      const llmOk = Boolean(resolveApiKey(config.providers.llm));
+      const visOk = Boolean(resolveApiKey(config.providers.vision));
+      const asrOk = hasLocalWhisper(config.providers.asr) || Boolean(resolveApiKey({ apiKeyEnv: config.providers.asr.apiKeyEnv, apiKey: config.providers.asr.apiKey }));
+      const ollama = await checkOllamaReachable(config.providers.ollama.baseUrl);
+      const whisperOk = hasLocalWhisper(config.providers.asr);
+      return sendJson(res, 200, {
+        mode: config.mode,
+        readiness: {
+          native: hasFfmpeg ? "✅ 随时可用" : "❌ 需先安装 ffmpeg",
+          lite: hasFfmpeg && llmOk && visOk && asrOk ? "✅ 已配置就绪" : "⚠️ 需在 .env 配置 API Key",
+          strict: hasFfmpeg && ollama.ok && whisperOk ? "✅ 本地离线就绪" : "⚠️ 需启动 Ollama 并配置 whisper-cli",
+        },
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/mode") {
+      const origin = String(req.headers.origin || "").toLowerCase();
+      if (origin && origin !== `http://127.0.0.1:${actualPort}` && origin !== `http://localhost:${actualPort}`) {
+        return sendJson(res, 403, { error: "Forbidden origin" });
+      }
+      try {
+        const body = await readJsonBody(req);
+        if (!VALID_MODES.includes(body.mode)) {
+          return sendJson(res, 400, { error: `不支持的模式: ${body.mode}` });
+        }
+        const saved = saveModeToConfig(body.mode, configPath);
+        return sendJson(res, 200, { ok: true, mode: saved.config.mode });
+      } catch (e) {
+        return sendJson(res, e.statusCode || 500, { error: String(e.message || e) });
+      }
     }
 
     if (req.method === "GET" && url.pathname === "/api/video") {

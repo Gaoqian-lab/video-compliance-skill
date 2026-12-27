@@ -1,23 +1,69 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { ensureLedgerHeader, verdictToZh } from "./engine.mjs";
+import { ENGINE_VERSION } from "./config.mjs";
+import { buildAuditProfile, collectLegalRefs, ensureLedgerHeader, verdictToZh } from "./engine.mjs";
 import {
   buildDuplicateProofText,
+  canReuseFingerprint,
   checkDuplicateFile,
   computeFileSha256,
   loadFingerprintIndex,
   recordAuditFingerprint,
   saveFingerprintIndex,
 } from "./fingerprint.mjs";
-import { applyMechanicalGuards, checkSilentFinishedVideo, mergeChannelVerdicts } from "./guards.mjs";
-import { detectAudioVolume, extractAudioWav, extractKeyframes } from "./media.mjs";
+import { checkSilentFinishedVideo } from "./guards.mjs";
+import { detectAudioVolume, extractAudioWav, extractSampledFrames } from "./media.mjs";
 import { compareElapsedTime, estimateNativeTokens, resolvePricing } from "./metering.mjs";
 import { hasLocalWhisper, transcribeAudio } from "./providers/index.mjs";
 import { generateStaticHtmlReport } from "./report-html.mjs";
+import {
+  evaluateTranscript,
+  mergeFindings,
+  mergeRepeatedSegments,
+  normalizeSegments,
+  normalizeVisualFindings,
+  resolveTimelineVerdict,
+  summarizeTimeline,
+} from "./timeline.mjs";
 
 function sanitizeTsvCell(v) {
   return String(v || "").replace(/[\t\r\n]+/g, " ").trim();
+}
+
+/**
+ * How many 4x4 sheets (or individual frames when sheets are absent) the host model confirms it has looked at.
+ * Rejects out-of-range counts (e.g. reviewedSheets: 99 for 2 sheets) and duplicate/unknown IDs.
+ */
+function countReviewedSheets(reviewed, sheets) {
+  if (sheets.length === 0) return 0;
+  if (typeof reviewed === "number") {
+    return Number.isInteger(reviewed) && reviewed >= 0 && reviewed <= sheets.length ? reviewed : 0;
+  }
+  if (!Array.isArray(reviewed)) return 0;
+  const known = new Set();
+  for (const r of reviewed) {
+    const hit = sheets.find((s) => String(s.index) === String(r) || s.path === r || path.basename(s.path) === String(r));
+    if (hit) known.add(hit.index);
+  }
+  return known.size;
+}
+
+function countReviewedFrames(reviewed, frames) {
+  if (!Array.isArray(frames) || frames.length === 0) return 0;
+  if (typeof reviewed === "number") {
+    return Number.isInteger(reviewed) && reviewed >= 0 && reviewed <= frames.length ? reviewed : 0;
+  }
+  if (!Array.isArray(reviewed)) return 0;
+  const known = new Set();
+  for (const r of reviewed) {
+    const hit = frames.find((f, idx) => {
+      const p = typeof f === "string" ? f : f?.path || "";
+      return String(idx + 1) === String(r) || p === r || (p && path.basename(p) === String(r));
+    });
+    if (hit) known.add(typeof hit === "string" ? hit : hit.path || String(hit));
+  }
+  return known.size;
 }
 
 /**
@@ -35,6 +81,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
   const startedAtMs = Date.now();
   const localWhisperReady = hasLocalWhisper(config.providers?.asr);
   const fpIndex = loadFingerprintIndex(outputDir);
+  const auditProfile = buildAuditProfile(config, bundle);
   const items = [];
 
   for (let i = 0; i < files.length; i++) {
@@ -44,7 +91,9 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
     const dupCheck = checkDuplicateFile(absPath, fpIndex, {
       reusedHistory: !options.force,
       rulesVerifiedAt: bundle.verifiedAt,
-      withVision: Boolean(options.withVision),
+      withVision: true,
+      auditProfile,
+      ignoreSafelist: Boolean(options.ignoreSafelist),
     });
 
     if (dupCheck.isDuplicate && dupCheck.canReuse && !options.force) {
@@ -112,12 +161,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
         ? checkSilentFinishedVideo(audioInfo, isFinished, config.media)
         : { flagged: false, note: "" };
 
-    const { duration, frames } = extractKeyframes(absPath, itemDir, {
-      count: config.media.frames || 6,
-      width: config.media.frameWidth || 1280,
-      sharpen: true,
-      prefix: "f_",
-    });
+    const { duration, frames, sheets, sampling, expectedFrames, complete } = extractSampledFrames(absPath, itemDir, config.media, { prefix: "f_" });
     const frameStatus = frames.length > 0 ? "ok" : "failed";
 
     let thumbRel = "";
@@ -130,6 +174,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
 
     // P0-1 Fix: Preserve audio probe failures instead of collapsing into confirmed_empty
     let asrText = "";
+    let asrSegments = [];
     let asrStatus = "failed";
     if (audioInfo.status !== "ok") {
       asrStatus = "probe_failed";
@@ -141,6 +186,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
         const res = await transcribeAudio({ ...config, mode: "strict" }, wavPath);
         if (res.status === "ok") {
           asrText = res.text || "";
+          asrSegments = res.segments || [];
           asrStatus = asrText ? "completed" : "confirmed_empty";
         } else {
           asrStatus = "failed";
@@ -178,19 +224,26 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
       duration: Number(duration.toFixed(1)),
       frameStatus,
       frames: frames.map((f) => f.path),
+      frameTimes: frames.map((f) => f.timeSec),
+      sheets,
+      sampling: sampling.label,
+      expectedFrames,
+      framesComplete: complete,
       thumbRel,
       audioStatus: audioInfo.status,
       silentNote: silentCheck.flagged ? silentCheck.note : "",
       asrStatus,
       asrText,
+      asrSegments,
     });
   }
 
   const activeItems = items.filter((it) => !it.safelisted && it.frameStatus !== "skipped_duplicate");
   const totalDurationSec = +activeItems.reduce((s, it) => s + Number(it.duration || 0), 0).toFixed(1);
   const totalFrames = activeItems.reduce((s, it) => s + (Array.isArray(it.frames) ? it.frames.length : 0), 0);
+  const totalSheets = activeItems.reduce((n, it) => n + (Array.isArray(it.sheets) ? it.sheets.length : 0), 0);
   const pricing = resolvePricing(config);
-  const nativeEst = estimateNativeTokens({ videoCount: activeItems.length, totalFrames, pricing });
+  const nativeEst = estimateNativeTokens({ videoCount: activeItems.length, totalFrames, totalSheets, pricing });
   const estSeconds =
     Number(options.plan?.estSeconds || 0) ||
     (activeItems.length === 0 ? 0 : +Math.max(1, activeItems.length * 8).toFixed(1));
@@ -201,6 +254,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
     safelistHits: items.length - activeItems.length,
     totalDurationSec,
     totalFrames,
+    totalSheets,
     estSeconds,
     ...nativeEst,
   };
@@ -208,6 +262,8 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
   const manifestPath = path.join(outputDir, "native-prepare.json");
   const payload = {
     mode: "native",
+    engineVersion: ENGINE_VERSION,
+    auditProfile,
     batchId,
     startedAtMs,
     generatedAt: new Date().toISOString().replace("T", " ").slice(0, 19),
@@ -221,6 +277,7 @@ export async function prepareNativeBatch(files, config, bundle, options = {}) {
       severity: r.severity,
       description: r.description,
       legalRef: r.legalRef,
+      visual: Array.isArray(r.channel) && r.channel.includes("vision"),
     })),
     safePhrases: bundle.safePhrases.map((p) => p.phrase),
     items,
@@ -250,9 +307,17 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
   if (!manifest || !Array.isArray(manifest.items)) {
     throw new Error(`预处理清单格式无效: ${manifestPath}`);
   }
-  if (judgmentsInput?.batchId && manifest.batchId && judgmentsInput.batchId !== manifest.batchId) {
-    throw new Error(`batchId 不匹配: 清单为 ${manifest.batchId}，提交为 ${judgmentsInput.batchId}`);
+  if (manifest.batchId) {
+    if (Array.isArray(judgmentsInput) || !judgmentsInput?.batchId || judgmentsInput.batchId !== manifest.batchId) {
+      throw new Error(`batchId 不匹配: 清单为 ${manifest.batchId}，提交为 ${Array.isArray(judgmentsInput) ? "(数组无batchId)" : judgmentsInput?.batchId || "(缺失)"}`);
+    }
   }
+  const currentAuditProfile = buildAuditProfile(config, bundle);
+  const manifestEngineOk = !manifest.engineVersion || manifest.engineVersion === ENGINE_VERSION;
+  if (!manifestEngineOk) {
+    throw new Error(`预处理清单版本不匹配: 清单为 ${manifest.engineVersion}，当前引擎为 ${ENGINE_VERSION}，请重新 prepare。`);
+  }
+  const manifestProfileMatch = Boolean(manifest.auditProfile) && manifest.auditProfile === currentAuditProfile;
 
   const prepById = new Map();
   const prepByFile = new Map();
@@ -335,8 +400,20 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
     if (prep.frameStatus === "skipped_duplicate" && prep.duplicateInfo?.isDuplicate) {
       const d = prep.duplicateInfo;
       const liveEntry = fpIndex.byHash?.[d.sha256];
-      const liveVerdict = liveEntry?.latestVerdict || d.firstVerdict || "gray";
-      const liveRules = Array.isArray(liveEntry?.latestRules) ? liveEntry.latestRules : d.firstRules || [];
+      // P0-03 Fix: Re-validate duplicate eligibility during finalize so legacy manifests cannot smuggle stale v0.3 passes.
+      const duplicateStillReusable =
+        Boolean(liveEntry) &&
+        canReuseFingerprint(liveEntry, {
+          rulesVerifiedAt: bundle.verifiedAt,
+          withVision: true,
+          auditProfile: currentAuditProfile,
+        });
+      const liveVerdict = duplicateStillReusable ? liveEntry.latestVerdict || d.firstVerdict || "gray" : "gray";
+      const liveRules = duplicateStillReusable
+        ? Array.isArray(liveEntry?.latestRules)
+          ? liveEntry.latestRules
+          : d.firstRules || []
+        : ["CHANNEL_INCOMPLETE", "VISUAL_UNREVIEWED"];
       const refreshedProof = liveEntry
         ? buildDuplicateProofText({
             currentFile: absFile,
@@ -377,6 +454,9 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
         silentNote: "",
         thumbRel: "",
         samplingNote: `SHA-256: ${d.shortHash} ｜ 大小: ${d.sizeBytes} 字节 ｜ 零积分复用`,
+        timeline: Array.isArray(liveEntry?.latestTimeline) ? liveEntry.latestTimeline : [],
+        channelIssues: duplicateStillReusable ? [] : ["历史指纹已失效，需重新审核"],
+        visualReview: { status: duplicateStillReusable ? "completed" : "incomplete" },
         guardTags: [`重复上传第${d.duplicateCount}次`],
         sha256: d.sha256,
         sizeBytes: d.sizeBytes,
@@ -425,6 +505,8 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
         asrText: "",
         silentNote: "",
         thumbRel: "",
+        timeline: [],
+        channelIssues: [],
         guardTags: ["文件白名单秒过"],
       };
       results.push(safeItem);
@@ -434,73 +516,110 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
       continue;
     }
 
-    // P0-1 Fix: Explicitly track required channel completion in native mode
+    // P0-01 / P0-03 Fix: Explicitly track required channel completion in native mode
     const channelIssues = [];
+    if (!manifest.engineVersion) {
+      channelIssues.push("预处理清单缺少 engineVersion（旧版清单），需重新 prepare");
+    } else if (manifest.auditProfile && !manifestProfileMatch) {
+      channelIssues.push("规则/抽帧配置在 prepare 后发生变化，需重新 prepare");
+    }
     if (prep.frameStatus !== "ok" || !Array.isArray(prep.frames) || prep.frames.length === 0) {
       channelIssues.push("视频抽帧失败或0帧");
+    } else if (prep.framesComplete !== true) {
+      channelIssues.push(`抽帧不完整(应抽约 ${prep.expectedFrames || "?"} 帧，实得 ${prep.frames.length} 帧)`);
     }
-    const ocrText = String(raw.ocrText ?? raw.ocr_text ?? "").trim();
+    // Untimed OCR text stays "none" (a guessed second would send the reviewer to the wrong place)
+    const ocrSegments = mergeRepeatedSegments(
+      normalizeSegments(raw.ocrSegments ?? raw.ocr_segments ?? raw.ocrText ?? raw.ocr_text ?? "", { channel: "ocr" }).map((seg) => ({ ...seg, channel: "ocr" }))
+    );
+    const ocrText = ocrSegments.map((seg) => seg.text).join("\n");
     const ocrStatus = raw.ocrStatus || raw.ocr_status || (ocrText ? "completed" : "unspecified");
     if (!["completed", "confirmed_empty"].includes(ocrStatus)) {
       channelIssues.push(`OCR通道状态未确认(${ocrStatus})`);
     }
 
-    const asrText = String(raw.asrText ?? raw.asr_text ?? prep.asrText ?? "").trim();
+    const prepSegments = Array.isArray(prep.asrSegments) && prep.asrSegments.length > 0 ? prep.asrSegments : prep.asrText || "";
+    const hostSegments = raw.asrSegments ?? raw.asr_segments ?? raw.asrText ?? raw.asr_text;
+    const toAudio = (input) => normalizeSegments(input, { channel: "audio", durationSec: prep.duration, estimate: true });
+    const audioSegments = toAudio(hostSegments ?? prepSegments).map((seg) => ({ ...seg, channel: "audio" }));
+    const asrText = audioSegments.map((seg) => seg.text).join("\n");
     const asrStatus =
       raw.asrStatus ||
       raw.asr_status ||
       (asrText ? "completed" : prep.asrStatus === "confirmed_empty" ? "confirmed_empty" : prep.asrStatus || "unspecified");
     if (!["completed", "confirmed_empty"].includes(asrStatus)) {
       channelIssues.push(`口播ASR通道未完成(${asrStatus})`);
+    } else if (/^pending/i.test(String(prep.asrStatus || "")) && asrStatus === "completed" && !asrText.trim()) {
+      channelIssues.push("口播ASR标记为completed但未提供任何转写内容（无口播请填 confirmed_empty）");
     }
 
-    const guarded = applyMechanicalGuards({
-      rawJudge: {
+    // Visual review must be explicitly finished: a red-line verdict AND every 4x4 sheet (or every frame when sheets are absent) confirmed as viewed
+    const visionVerdict = String(raw.visionVerdict || raw.vision_verdict || "").toLowerCase();
+    const visionFindingsRaw = raw.visionFindings || raw.vision_findings;
+    const visual = normalizeVisualFindings(
+      {
+        verdict: visionVerdict,
+        findings: visionFindingsRaw,
+        rules: raw.visionRules || raw.vision_rules,
+        evidence: raw.visionEvidence || raw.vision_evidence,
+      },
+      bundle,
+      prep.duration > 0 ? { startSec: 0, endSec: prep.duration } : {}
+    );
+    const sheets = Array.isArray(prep.sheets) ? prep.sheets : [];
+    const frames = Array.isArray(prep.frames) ? prep.frames : [];
+    const reviewedSheets = countReviewedSheets(raw.reviewedSheets ?? raw.reviewed_sheets, sheets);
+    const reviewedFrames = countReviewedFrames(raw.reviewedFrames ?? raw.reviewed_frames, frames);
+    const visionJudged = ["pass", "violation", "gray"].includes(visionVerdict) && visual.valid;
+    const coverageOk = sheets.length > 0 ? reviewedSheets === sheets.length : frames.length > 0 && reviewedFrames === frames.length;
+    const visionDone = visionJudged && coverageOk;
+    if (!visionJudged) channelIssues.push("画面红线未审核(缺少有效 visionVerdict)");
+    else if (!coverageOk) {
+      channelIssues.push(
+        sheets.length > 0
+          ? `画面未看完(已确认 ${reviewedSheets}/${sheets.length} 张拼图)`
+          : `画面未看完(无拼图时需确认全部 ${frames.length} 帧，已确认 ${reviewedFrames} 帧)`
+      );
+    }
+    const visualStatus =
+      visionDone &&
+      prep.frameStatus === "ok" &&
+      prep.framesComplete === true &&
+      Boolean(manifest.engineVersion) &&
+      ["completed", "confirmed_empty"].includes(ocrStatus)
+        ? "completed"
+        : "incomplete";
+
+    const evaluated = evaluateTranscript({
+      audioSegments,
+      ocrSegments,
+      referenceAudioSegments: hostSegments === undefined ? [] : toAudio(prepSegments),
+      modelRaw: {
         verdict: raw.verdict,
+        findings: raw.findings,
         rules: raw.rules,
         quote: raw.quote,
         evidence: raw.evidence,
         fix_hint: raw.fixHint || raw.fix_hint,
+        timeSec: raw.timeSec,
       },
-      ocrText,
-      asrText,
-      keywordsByRule: bundle.keywordsByRule,
-      safeLabelPatterns: bundle.safeLabelPatterns,
-      safePhrases: bundle.safePhrases,
+      bundle,
     });
-
-    if (guarded.verdict === "violation") {
-      const known = guarded.rules.map((id) => bundle.rulesById[id]).filter(Boolean);
-      if (known.length > 0 && known.every((r) => r.severity === "gray")) {
-        guarded.verdict = "gray";
-      }
-    }
-
-    const visEnabled = Boolean(raw.visionVerdict || raw.vision_verdict);
-    const merged = mergeChannelVerdicts(guarded.verdict, raw.visionVerdict || raw.vision_verdict, visEnabled);
-    let finalVerdict = merged.verdict;
-    const finalRules = [...new Set([...guarded.rules, ...(merged.visionTag ? [merged.visionTag] : [])])];
-
-    // Never issue a clean pass when any required channel failed or was left unconfirmed
-    if (finalVerdict === "pass" && channelIssues.length > 0) {
-      finalVerdict = "gray";
-      if (!finalRules.includes("CHANNEL_INCOMPLETE")) finalRules.push("CHANNEL_INCOMPLETE");
-    }
-
-    const legalRefs = [...new Set(finalRules.map((id) => bundle.rulesById[id]?.legalRef).filter(Boolean))];
-    let fixHint = guarded.fixHint;
-    if (!fixHint && finalVerdict !== "pass") {
-      const matched = bundle.rules.find((r) => finalRules.includes(r.id));
-      if (matched?.fixHint) fixHint = matched.fixHint;
-    }
+    const timeline = mergeFindings(evaluated.findings, visual.findings);
+    const { verdict: finalVerdict, rules: finalRules } = resolveTimelineVerdict(timeline, {
+      channelIssues,
+      hasVisualTrack: true,
+      visualStatus,
+      noText: evaluated.noText,
+    });
+    const summary = summarizeTimeline(timeline);
+    const legalRefs = collectLegalRefs(finalRules, bundle);
 
     const silentNote = prep.silentNote || "";
     const evParts = [
-      guarded.evidence,
-      guarded.quote ? `引用: 「${guarded.quote}」` : "",
-      raw.visionEvidence ? `画面: ${raw.visionEvidence}` : "",
+      summary.evidence || (evaluated.noText ? "无有效字幕与口播" : "字幕与口播逐句未发现未放行问题"),
       channelIssues.length ? `通道缺口: ${channelIssues.join("; ")}` : "",
-      guarded.noiseDropped ? `丢噪:${guarded.noiseDropped}` : "",
+      evaluated.noiseDropped ? `丢噪:${evaluated.noiseDropped}` : "",
       silentNote,
     ].filter(Boolean);
 
@@ -511,15 +630,26 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
       verdict: finalVerdict,
       rules: finalRules,
       legalRefs,
-      quote: guarded.quote,
+      quote: summary.quote,
       evidence: evParts.join(" ｜ ").slice(0, 400),
-      fixHint,
+      fixHint: finalVerdict === "pass" ? "" : summary.fixHint,
+      timeline,
+      channelIssues,
+      visualReview: {
+        status: visualStatus,
+        sampling: prep.sampling || "",
+        frames: prep.frames?.length || 0,
+        expectedFrames: prep.expectedFrames || 0,
+        sheets: sheets.length,
+        reviewedSheets,
+      },
+      channels: { ocr: ocrStatus, asr: asrStatus, vision: visionDone ? "completed" : "incomplete" },
       ocrText: ocrText.slice(0, 500),
       asrText: asrText.slice(0, 500),
       silentNote,
       thumbRel: prep.thumbRel || "",
       samplingNote: prep.frames ? `抽样 ${prep.frames.length} 帧 / 时长 ${prep.duration || 0}s` : "",
-      guardTags: guarded.guardTags,
+      guardTags: evaluated.guardTags,
       sha256: prep.sha256 || "",
       sizeBytes: prep.sizeBytes || 0,
       duplicateInfo: prep.duplicateInfo || null,
@@ -534,7 +664,9 @@ export function finalizeNativeBatch(judgmentsInput, config, bundle, options = {}
         rules: item.rules,
         evidence: item.evidence,
         rulesVerifiedAt: bundle.verifiedAt,
-        withVision: visEnabled,
+        withVision: visualStatus === "completed",
+        auditProfile: channelIssues.length > 0 ? "incomplete" : manifest.auditProfile || "",
+        timeline: item.timeline,
         timestamp: ts,
         type: prep.duplicateInfo?.isDuplicate ? "duplicate_reaudited" : "initial",
       });

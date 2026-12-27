@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { formatPostAuditSummary } from "./metering.mjs";
+import { formatSec } from "./timeline.mjs";
+
+const CHANNEL_LABEL = { audio: "口播", ocr: "字幕", visual: "画面" };
 
 function esc(s) {
   return String(s || "")
@@ -16,8 +19,11 @@ function redactAbsPaths(s) {
     .replace(/「(?:[A-Za-z]:[\\/]|\/)[^」\r\n\u2028\u2029]*」/g, "「[本地路径已脱敏]」")
     .replace(/《(?:[A-Za-z]:[\\/]|\/)[^》\r\n\u2028\u2029]*》/g, "《[本地路径已脱敏]》")
     .replace(/\((?:[A-Za-z]:[\\/]|\/)(?:[^()\r\n\u2028\u2029]|\([^()\r\n\u2028\u2029]*\))*\)/g, "([本地路径已脱敏])")
+    .replace(/"(?:[A-Za-z]:[\\/]|\/)(?:\\.|[^"\r\n\u2028\u2029])*"/g, '"[本地路径已脱敏]"')
+    .replace(/'(?:[A-Za-z]:[\\/]|\/)(?:\\.|'(?=[^\r\n\u2028\u2029']*(?:[\\/]|\.[A-Za-z0-9]{1,8})[^\r\n\u2028\u2029']*')|'(?=[\p{L}\p{N}_])|[^'\r\n\u2028\u2029])*'/gu, "'[本地路径已脱敏]'")
+    .replace(/`(?:[A-Za-z]:[\\/]|\/)(?:\\.|[^`\r\n\u2028\u2029])*`/g, "`[本地路径已脱敏]`")
     .replace(
-      /(^|[ \t\r\n\u2028\u2029:：])(?:[A-Za-z]:[\\/]|\/)(?:[^\r\n\u2028\u2029"'<>」，;；｜| \t]|(?:[ \t]+(?!(?:与|和|失败|已|未|被)|[A-Za-z]:[\\/]|\/)))*/g,
+      /(^|[ \t\r\n\u2028\u2029:：'"`])(?:[A-Za-z]:[\\/]|\/)(?:[^\r\n\u2028\u2029"'`<>」，;；｜| \t]|(?:[ \t]+(?!(?:与|和|失败|已|未|被)|[A-Za-z]:[\\/]|\/)))*/g,
       "$1[本地路径已脱敏]"
     );
 }
@@ -37,6 +43,26 @@ function embedThumb(outputDir, thumbRel) {
   } catch {
     return "";
   }
+}
+
+function renderTimeline(timeline) {
+  if (!Array.isArray(timeline) || timeline.length === 0) return "";
+  const rows = timeline
+    .map((f) => {
+      const state = f.whitelisted
+        ? f.whitelistScope === "once"
+          ? "已放行（仅本条）"
+          : "已放行（白名单）"
+        : f.verdict === "violation"
+          ? "违规"
+          : "存疑";
+      const cls = f.whitelisted ? "p" : f.verdict === "violation" ? "v" : "g";
+      const approx = f.timeSource === "exact" || f.timeSec === null ? "" : "约 ";
+      const channels = (f.channels || [f.channel]).map((c) => CHANNEL_LABEL[c] || c).join("+");
+      return `<tr><td>${approx}${esc(formatSec(f.timeSec))}</td><td><span class="badge ${cls}">${state}</span></td><td>${esc(channels)}</td><td>${esc(redactAbsPaths(f.quote))}</td><td>${esc((f.ruleIds || [f.ruleId]).join(","))}</td><td>${esc(redactAbsPaths(f.reason))}</td><td>${esc(redactAbsPaths(f.suggestion))}</td></tr>`;
+    })
+    .join("");
+  return `<table class="tl"><thead><tr><th>时间</th><th>状态</th><th>来源</th><th>原话 / 画面</th><th>规则</th><th>原因</th><th>怎么改</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 export function generateStaticHtmlReport({ outputDir, bundle, stats, results, metering = null }) {
@@ -77,11 +103,12 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results, me
           <div class="meta">
             <p><strong>判定说明：</strong>${esc(redactAbsPaths(r.evidence))}</p>
             ${r.duplicateInfo?.shareProofText ? `<pre class="dup-proof">${esc(r.duplicateInfo.shareProofText)}</pre>` : r.duplicateInfo?.proofText ? `<pre class="dup-proof">${esc(redactAbsPaths(r.duplicateInfo.proofText))}</pre>` : ""}
-            ${r.quote ? `<p class="quote"><strong>逐字引文：</strong>「${esc(r.quote)}」</p>` : ""}
-            ${legalText ? `<p><strong>参考依据：</strong>${esc(legalText)}</p>` : ""}
-            ${r.fixHint ? `<p class="fix"><strong>修改建议：</strong>${esc(r.fixHint)}</p>` : ""}
-            ${hasTranscript ? `<details><summary>展开口播与字幕原文</summary><pre>【口播】${esc(r.asrText || "无")}\n【字幕】${esc(r.ocrText || "无")}</pre></details>` : ""}
-            <p class="path">${r.samplingNote ? `${esc(r.samplingNote)} ｜ ` : ""}文件名：${esc(r.fileName)}</p>
+            ${r.quote ? `<p class="quote"><strong>逐字引文：</strong>「${esc(redactAbsPaths(r.quote))}」</p>` : ""}
+            ${renderTimeline(r.timeline)}
+            ${legalText ? `<p><strong>参考依据：</strong>${esc(redactAbsPaths(legalText))}</p>` : ""}
+            ${r.fixHint ? `<p class="fix"><strong>修改建议：</strong>${esc(redactAbsPaths(r.fixHint))}</p>` : ""}
+            ${hasTranscript ? `<details><summary>展开口播与字幕原文</summary><pre>【口播】${esc(redactAbsPaths(r.asrText || "无"))}\n【字幕】${esc(redactAbsPaths(r.ocrText || "无"))}</pre></details>` : ""}
+            <p class="path">${r.samplingNote ? `${esc(redactAbsPaths(r.samplingNote))} ｜ ` : ""}文件名：${esc(r.fileName)}</p>
           </div>
         </div>
       </article>`;
@@ -126,6 +153,9 @@ export function generateStaticHtmlReport({ outputDir, bundle, stats, results, me
     .meta p { margin:4px 0; }
     .quote { background:#fef2f2; padding:6px 10px; border-radius:6px; color:#991b1b; }
     .fix { background:#eff6ff; padding:6px 10px; border-radius:6px; color:#1e40af; }
+    .tl { width:100%; border-collapse:collapse; font-size:12px; margin:8px 0; }
+    .tl th, .tl td { border:1px solid #e5e7eb; padding:4px 6px; text-align:left; vertical-align:top; word-break:break-word; }
+    .tl th { background:#f9fafb; } .tl .badge { white-space:nowrap; }
     .path { font-size:12px; color:var(--muted); word-break:break-all; }
     details { margin-top:6px; font-size:12px; color:var(--muted); }
     pre { white-space:pre-wrap; background:#f9fafb; padding:8px; border-radius:6px; border:1px solid #e5e7eb; color:#374151; }

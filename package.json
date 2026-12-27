@@ -1,6 +1,6 @@
 {
   "name": "video-compliance-skill",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Multimodal e-commerce short-video compliance pre-audit Agent Skill & local interactive review station (8GB RAM friendly, blind two-pass anti-hallucination engine).",
   "type": "module",
   "license": "MIT",
@@ -11,7 +11,7 @@
     "video-compliance": "./src/cli.mjs"
   },
   "scripts": {
-    "test": "node --test test/guards.test.mjs",
+    "test": "node --test test/guards.test.mjs test/v040.test.mjs",
     "doctor": "node ./src/cli.mjs doctor",
     "init": "node ./src/cli.mjs init"
   },

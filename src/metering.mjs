@@ -1,4 +1,4 @@
-import { getVideoDuration } from "./media.mjs";
+import { getVideoDuration, planFrameCount, resolveSampling, SHEET_COLS, SHEET_ROWS } from "./media.mjs";
 
 export const DEFAULT_PRICING = {
   currency: "CNY",
@@ -10,6 +10,8 @@ export const DEFAULT_PRICING = {
   nativePointsPer10kTokens: null,
   // 单张关键帧视觉输入 Token 估算基准
   tokensPerImage: 765,
+  // 单张 4×4 拼图（16 帧）视觉输入 Token 估算基准
+  tokensPerSheet: 1600,
 };
 
 function nonNegNum(v, fallback = 0) {
@@ -36,6 +38,7 @@ export function resolvePricing(config) {
     asrPerMinute: nonNegNum(p.asrPerMinute, DEFAULT_PRICING.asrPerMinute),
     nativePointsPer10kTokens: nativePts,
     tokensPerImage: Math.max(100, Math.round(nonNegNum(p.tokensPerImage, DEFAULT_PRICING.tokensPerImage))),
+    tokensPerSheet: Math.max(100, Math.round(nonNegNum(p.tokensPerSheet, DEFAULT_PRICING.tokensPerSheet))),
   };
 }
 
@@ -60,11 +63,15 @@ export function calculateCostRmb({
   return +(llmCost + visCost + asrCost).toFixed(4);
 }
 
-export function estimateNativeTokens({ videoCount = 0, totalFrames = 0, pricing }) {
+export function estimateNativeTokens({ videoCount = 0, totalFrames = 0, totalSheets = 0, pricing }) {
   const p = pricing || DEFAULT_PRICING;
   const frames = nonNegNum(totalFrames);
   const videos = nonNegNum(videoCount);
-  const estInputTokens = Math.round(frames * p.tokensPerImage + videos * 1200);
+  // With 4x4 sheets the model reads sheets, not every single frame
+  const sheets = nonNegNum(totalSheets);
+  const imageTokens =
+    sheets > 0 ? sheets * nonNegNum(p.tokensPerSheet, DEFAULT_PRICING.tokensPerSheet) : frames * p.tokensPerImage;
+  const estInputTokens = Math.round(imageTokens + videos * 1200);
   const estOutputTokens = Math.round(videos * 350);
   const estTotalTokens = estInputTokens + estOutputTokens;
   const estNativePoints =
@@ -74,19 +81,26 @@ export function estimateNativeTokens({ videoCount = 0, totalFrames = 0, pricing 
   return { estInputTokens, estOutputTokens, estTotalTokens, estNativePoints };
 }
 
+// Single frames (no sheet) sent per vision request
+export const FRAMES_PER_CALL = 8;
+
 export function estimateBatchPlan(files, config, options = {}) {
   const mode = config?.mode || "native";
   const pricing = resolvePricing(config);
   const count = files.length;
-  const framesPerVideo = Math.max(1, Math.round(nonNegNum(config?.media?.frames, 6)));
+  const sampling = resolveSampling(config?.media);
+  const useSheets = sampling.mode === "fps" && config?.media?.contactSheet !== false;
+  const sheetsPerCall = Math.max(1, Math.round(nonNegNum(config?.media?.sheetsPerCall, 2)));
   const withVision = Boolean(options.withVision);
   const visionEnabled = config?.providers?.vision?.enabled !== false && !options.noVisionOcr;
-  const visionFramesPerVideo = withVision && visionEnabled ? Math.min(4, framesPerVideo) : 0;
   const probeDuration = options.probeDuration !== false;
 
   let totalDurationSec = 0;
   let probedCount = 0;
   let unprobedCount = 0;
+  let sampledFrames = 0;
+  let sampledSheets = 0;
+  let callsPerPass = 0;
   const defaultSec = 30;
 
   for (const f of files) {
@@ -104,21 +118,32 @@ export function estimateBatchPlan(files, config, options = {}) {
       totalDurationSec += d;
       probedCount++;
     } else {
-      totalDurationSec += defaultSec;
+      d = defaultSec;
+      totalDurationSec += d;
       unprobedCount++;
     }
+    const n = planFrameCount(d, sampling);
+    const sheets = useSheets ? Math.ceil(n / (SHEET_COLS * SHEET_ROWS)) : 0;
+    sampledFrames += n;
+    sampledSheets += sheets;
+    callsPerPass += useSheets ? Math.ceil(sheets / sheetsPerCall) : Math.ceil(n / FRAMES_PER_CALL);
   }
   totalDurationSec = +totalDurationSec.toFixed(1);
 
-  const ocrFrames = mode === "native" || visionEnabled ? count * framesPerVideo : 0;
-  const extraVisionFrames = mode === "native" ? 0 : count * visionFramesPerVideo;
-  const totalFrames = ocrFrames + extraVisionFrames;
+  // OCR and the red-line pass look at the same sampled frames, so frames are counted once and images per pass
+  const seesFrames = mode === "native" || visionEnabled;
+  const totalFrames = seesFrames ? sampledFrames : 0;
+  const totalSheets = seesFrames ? sampledSheets : 0;
+  const passes = withVision ? 2 : 1;
 
   const baseSecPerFile = mode === "strict" ? 35 : mode === "native" ? 8 : 12;
   const visionExtraSec = mode !== "native" && withVision ? 4 : 0;
+  // The first vision request of each pass is part of the per-file baseline; longer clips need more requests
+  const extraCalls = mode === "native" || !visionEnabled ? 0 : Math.max(0, callsPerPass - count) * passes;
+  const extraCallSec = extraCalls * (mode === "strict" ? 12 : 5);
   const avgDurationSec = count > 0 ? totalDurationSec / count : 0;
   const durationFactor = avgDurationSec > 60 ? 1.25 : avgDurationSec > 0 && avgDurationSec < 15 ? 0.85 : 1.0;
-  const estSeconds = count === 0 ? 0 : +Math.max(1, count * (baseSecPerFile + visionExtraSec) * durationFactor).toFixed(1);
+  const estSeconds = count === 0 ? 0 : +Math.max(1, count * (baseSecPerFile + visionExtraSec) * durationFactor + extraCallSec).toFixed(1);
   const estMinutes = count === 0 ? 0 : +Math.max(0.1, estSeconds / 60).toFixed(1);
 
   if (mode === "strict") {
@@ -129,6 +154,7 @@ export function estimateBatchPlan(files, config, options = {}) {
       probedCount,
       unprobedCount,
       totalFrames,
+      totalSheets,
       estSeconds,
       estMinutes,
       estInputTokens: 0,
@@ -142,7 +168,7 @@ export function estimateBatchPlan(files, config, options = {}) {
   }
 
   if (mode === "native") {
-    const nat = estimateNativeTokens({ videoCount: count, totalFrames, pricing });
+    const nat = estimateNativeTokens({ videoCount: count, totalFrames, totalSheets, pricing });
     return {
       count,
       mode,
@@ -150,6 +176,7 @@ export function estimateBatchPlan(files, config, options = {}) {
       probedCount,
       unprobedCount,
       totalFrames,
+      totalSheets,
       estSeconds,
       estMinutes,
       ...nat,
@@ -160,8 +187,11 @@ export function estimateBatchPlan(files, config, options = {}) {
   }
 
   // Lite cloud API mode
-  const estVisionPromptTokens = Math.round(totalFrames * pricing.tokensPerImage + (visionEnabled ? count * 220 : 0) + (withVision ? count * 300 : 0));
-  const estVisionCompletionTokens = Math.round((visionEnabled ? count * 240 : 0) + (withVision ? count * 180 : 0));
+  const imageTokensPerPass = totalSheets > 0 ? totalSheets * pricing.tokensPerSheet : totalFrames * pricing.tokensPerImage;
+  const estVisionPromptTokens = visionEnabled
+    ? Math.round(imageTokensPerPass * passes + callsPerPass * (220 + (withVision ? 300 : 0)))
+    : 0;
+  const estVisionCompletionTokens = visionEnabled ? Math.round(callsPerPass * (240 + (withVision ? 180 : 0))) : 0;
   const estLlmPromptTokens = Math.round(count * 2600);
   const estLlmCompletionTokens = Math.round(count * 320);
   const estInputTokens = estVisionPromptTokens + estLlmPromptTokens;
@@ -186,6 +216,7 @@ export function estimateBatchPlan(files, config, options = {}) {
     probedCount,
     unprobedCount,
     totalFrames,
+    totalSheets,
     estSeconds,
     estMinutes,
     estInputTokens,
@@ -284,7 +315,7 @@ export function compareElapsedTime({ estSeconds = 0, actualSeconds = 0, context 
         reasons.push(`其中 ${errorCount} 条素材触发报错或请求超时`);
       }
       if (withVision) {
-        reasons.push("开启了额外画面红线检查（--with-vision），增加了二次抽帧与视觉推理耗时");
+        reasons.push("开启了画面红线检查（--with-vision，v0.4.0 起默认开启），增加了一轮视觉推理耗时");
       }
       if (avgDurationSec > 60) {
         reasons.push(`视频平均时长较长（${avgDurationSec.toFixed(1)}s），抽帧与音频转写耗时增加`);
@@ -345,7 +376,7 @@ export function formatTimingComparison(timing) {
 
 export function formatPreAuditSummary(plan) {
   const durNote = plan.unprobedCount > 0 ? `（含 ${plan.unprobedCount} 条按 30s 兜底估算）` : "";
-  const base = `⏱️  审前预估质检耗时: 约 ${formatDurationSec(plan.estSeconds)}（素材总时长 ${plan.totalDurationSec}s${durNote} ｜ 计划抽帧 ${plan.totalFrames} 张）`;
+  const base = `⏱️  审前预估质检耗时: 约 ${formatDurationSec(plan.estSeconds)}（素材总时长 ${plan.totalDurationSec}s${durNote} ｜ 计划抽帧 ${plan.totalFrames} 张${plan.totalSheets ? ` / 拼图 ${plan.totalSheets} 张` : ""}）`;
   if (plan.mode === "strict") {
     return `${base}\n💰 预估费用: ¥0.00 / 0 积分（100% 本地离线）`;
   }

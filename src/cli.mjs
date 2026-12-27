@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   appendSafePhrase,
   appendSafelist,
+  ENGINE_VERSION,
   isLoopbackUrl,
   loadConfig,
   loadDotEnv,
@@ -14,18 +15,43 @@ import {
   STANDARD_DISCLAIMER,
   VALID_MODES,
 } from "./config.mjs";
-import { estimateAuditPlan, loadAlreadyJudged, runBatchAudit } from "./engine.mjs";
+import { auditScript, estimateAuditPlan, runBatchAudit } from "./engine.mjs";
 import { ensureFfmpeg, resolveFfmpegBins } from "./ffmpeg-bootstrap.mjs";
 import { runBatchIsolation } from "./isolate.mjs";
-import { collectVideoFiles } from "./media.mjs";
+import { collectVideoFiles, resolveSampling } from "./media.mjs";
 import { formatPostAuditSummary, formatPreAuditSummary } from "./metering.mjs";
 import { finalizeNativeBatch, prepareNativeBatch } from "./native.mjs";
 import { checkOllamaReachable, hasLocalWhisper, resolveApiKey } from "./providers/index.mjs";
 import { generateStaticHtmlReport } from "./report-html.mjs";
 import { startReviewServer } from "./review-server.mjs";
+import { formatSec } from "./timeline.mjs";
 import { scanDirectoryDiff, startFolderWatch } from "./watch.mjs";
 
-const BOOLEAN_FLAGS = new Set(["apply", "force", "with-vision", "mark-silent", "ignore-safelist", "no-auto-ffmpeg"]);
+const BOOLEAN_FLAGS = new Set(["apply", "force", "with-vision", "no-vision", "mark-silent", "ignore-safelist", "no-auto-ffmpeg", "with-llm", "json"]);
+const VERDICT_ICON = { violation: "🔴", gray: "🟡", pass: "🟢" };
+
+/** Loads config and applies the per-run overrides shared by all audit commands. */
+function loadRunConfig(flags) {
+  const { config, configPath } = loadConfig(flags.config);
+  if (flags.mode) {
+    if (!VALID_MODES.includes(flags.mode)) throw new Error(`不支持的模式 "${flags.mode}"，可选: ${VALID_MODES.join(" | ")}`);
+    config.mode = flags.mode;
+  }
+  if (flags.fps !== undefined) {
+    const fps = Number(flags.fps);
+    if (!(fps > 0 && fps <= 30)) throw new Error(`--fps 需为 0~30 之间的数字，收到: ${flags.fps}`);
+    config.media.sampling = "fps";
+    config.media.fps = fps;
+  }
+  if (flags["forbidden-words"]) {
+    config.forbiddenWordsPath = [flags["forbidden-words"], ...[].concat(config.forbiddenWordsPath || [])];
+  }
+  return { config, configPath };
+}
+
+function wantVision(flags) {
+  return !flags["no-vision"] && flags["with-vision"] !== false;
+}
 
 function parseArgs(argv) {
   const cmd = argv[0] || "help";
@@ -64,17 +90,18 @@ function modeLabel(m) {
 
 function printHelp() {
   console.log(`
-Video Compliance Guard v0.3.0 (MIT 开源版) — 电商短视频多模态合规预审工具
+Video Compliance Guard v${ENGINE_VERSION} (MIT 开源版) — 电商短视频多模态合规预审工具
 
 用法:
   node src/cli.mjs init [--mode native|lite|strict] [--platform cn-douyin-ecommerce] [--force]
   node src/cli.mjs setup-ffmpeg
   node src/cli.mjs mode [native|lite|strict]
   node src/cli.mjs doctor
-  node src/cli.mjs estimate <视频文件或目录...> [--mode native|lite|strict] [--with-vision] [--force] [--limit N] [--output <目录>]
-  node src/cli.mjs prepare <视频文件或目录...> [--output <目录>] [--mark-silent]
+  node src/cli.mjs estimate <视频文件或目录...> [--mode native|lite|strict] [--no-vision] [--force] [--limit N] [--output <目录>]
+  node src/cli.mjs prepare <视频文件或目录...> [--output <目录>] [--fps 4] [--mark-silent]
   node src/cli.mjs finalize <判罚JSON路径> [--output <目录>]
-  node src/cli.mjs audit <视频文件或目录...> [--mode lite|strict] [--with-vision] [--force] [--limit N] [--output <目录>]
+  node src/cli.mjs audit <视频文件或目录...> [--mode lite|strict] [--fps 4] [--no-vision] [--force] [--limit N] [--output <目录>]
+  node src/cli.mjs audit-script <台词.json|.srt|.txt|-> [--text "<台词>"] [--with-llm] [--duration 秒] [--release-once "<话术1>|<话术2>"] [--output <目录>] [--json]
   node src/cli.mjs watch <待审目录> [--output <目录>]
   node src/cli.mjs watch-diff <待审目录> [--output <目录>]
   node src/cli.mjs review [--output <目录>] [--port 8911]
@@ -83,6 +110,9 @@ Video Compliance Guard v0.3.0 (MIT 开源版) — 电商短视频多模态合规
   node src/cli.mjs allow-file "<视频绝对路径>"
 
 说明:
+  - 默认每秒抽 4 帧并拼成 4×4 拼图；画面红线审核默认开启，加 --no-vision 跳过时整片最高只能判灰色。
+  - 以上审核命令都可加 --forbidden-words <违禁词表.json>（兼容 forbidden_words_registry.json），也可写进配置 forbiddenWordsPath。
+  - audit-script 不需要视频文件，默认零费用纯程序扫描；allow-phrase 是永久加白，--release-once 只对本次生效。
   - 首次运行若未检测到本机 ffmpeg/ffprobe，将自动下载当前系统单文件静态版到 ~/.video-compliance-guard/bin/（彻底零依赖）。
 `);
 }
@@ -140,7 +170,7 @@ async function cmdDoctor(flags) {
   const hasTextOllama = ollama.models.some((m) => m.startsWith(config.providers.ollama.textModel));
   const hasVisOllama = ollama.models.some((m) => m.startsWith(config.providers.ollama.visionModel));
 
-  console.log("\n=== Video Compliance Guard v0.3.0 环境体检 ===");
+  console.log("\n=== Video Compliance Guard v" + ENGINE_VERSION + " 环境体检 ===");
   console.log(`操作系统: ${os.platform()} (${os.arch()}) ｜ 本机内存: ${totalMemGb} GB`);
   console.log(`配置文件: ${configPath || "(默认配置)"} ｜ 当前模式: ${modeLabel(config.mode)}`);
   console.log(`ffmpeg / ffprobe: ${hasFfmpeg ? `✅ 可用 (来源: ${ff.ffmpegSource}/${ff.ffprobeSource})` : "⚠️ 尚未安装（首次运行 audit/prepare 或执行 setup-ffmpeg 将自动下载静态单文件版）"}`);
@@ -148,7 +178,10 @@ async function cmdDoctor(flags) {
   console.log(`1. native (原生免配模式 · 推荐): ${hasFfmpeg ? "✅ 随时可用（无需任何 API Key，消耗当前客户端积分）" : "❌ 需先安装 ffmpeg"}`);
   console.log(`2. lite   (自配云端 API 批量):   文本=${llmKeyOk ? "✅" : "⚠️缺Key"} ｜ 视觉OCR=${visKeyOk ? "✅" : "⚠️缺Key"} ｜ 口播ASR=${localWhisperOk || asrKeyOk ? "✅" : "⚠️缺Key"}`);
   console.log(`3. strict (本地离线严苛模式):   Ollama文本=${ollama.ok && hasTextOllama ? "✅" : "⚠️未就绪"} ｜ Ollama视觉=${ollama.ok && hasVisOllama ? "✅" : "⚠️未就绪"} ｜ whisper-cli=${localWhisperOk ? "✅" : "⚠️未就绪"}`);
-  console.log(`\n规则库: ${bundle.packNames.join(" + ")}`);
+  const sampling = resolveSampling(config.media);
+  console.log(`\n抽帧方式: ${sampling.mode === "fps" ? `每秒 ${sampling.fps} 帧` : `⚠️ 整片只抽 ${sampling.count} 帧（旧方式，可能漏帧；删掉配置里的 media.sampling 即恢复每秒 4 帧）`}`);
+  console.log(`外部违禁词表: ${bundle.forbiddenWords.length > 0 ? `✅ ${bundle.forbiddenWords.length} 个词（${bundle.forbiddenWordFiles.join("、")}）` : "未配置（可选）"}`);
+  console.log(`规则库: ${bundle.packNames.join(" + ")}`);
   console.log(`规则库最早核验日期: ${bundle.verifiedAt}${bundle.isStale ? " ⚠️ 存在超期规则包，建议更新" : " ✅"}`);
   if (Number(totalMemGb) <= 10 && config.mode === "strict") {
     console.log("⚠️ 检测到本机内存 <= 10GB，建议使用 native 或 lite 模式，避免本地大模型卡顿。");
@@ -161,14 +194,7 @@ async function cmdEstimate(positional, flags) {
     console.error("请指定视频文件或目录，例如: node src/cli.mjs estimate ./待审视频");
     process.exit(1);
   }
-  const { config } = loadConfig(flags.config);
-  if (flags.mode) {
-    if (!VALID_MODES.includes(flags.mode)) {
-      console.error(`❌ 不支持的模式 "${flags.mode}"，可选: ${VALID_MODES.join(" | ")}`);
-      process.exit(1);
-    }
-    config.mode = flags.mode;
-  }
+  const { config } = loadRunConfig(flags);
   await ensureFfmpeg({ autoInstall: config.mode !== "strict" && !flags["no-auto-ffmpeg"] });
   const bundle = loadRulesBundle(config);
   const discovered = collectVideoFiles(positional);
@@ -179,7 +205,7 @@ async function cmdEstimate(positional, flags) {
   const limit = flags.limit ? parseInt(flags.limit, 10) : 0;
   const selected = limit > 0 ? discovered.slice(0, limit) : discovered;
 
-  const plan = estimateAuditPlan(selected, config, { withVision: Boolean(flags["with-vision"]) });
+  const plan = estimateAuditPlan(selected, config, { withVision: wantVision(flags) });
   console.log(`\n📋 审前费用与耗时预估（只读探测，未调用任何模型、0 费用 / 0 积分）`);
   console.log(`   待审素材: ${plan.count} 条（共发现 ${discovered.length} 条）｜ 模式: ${plan.mode} ｜ 规则更新: ${bundle.verifiedAt}`);
   console.log(formatPreAuditSummary(plan) + "\n");
@@ -190,7 +216,7 @@ async function cmdPrepare(positional, flags) {
     console.error("请指定视频文件或目录，例如: node src/cli.mjs prepare ./待审视频");
     process.exit(1);
   }
-  const { config } = loadConfig(flags.config);
+  const { config } = loadRunConfig(flags);
   const ff = await ensureFfmpeg({ autoInstall: config.mode !== "strict" && !flags["no-auto-ffmpeg"] });
   if (!ff.ready) {
     console.error("❌ 未检测到 ffmpeg / ffprobe，请运行 setup-ffmpeg 或手动安装 ffmpeg 后重试。");
@@ -215,12 +241,12 @@ async function cmdPrepare(positional, flags) {
   });
   const dupItems = res.items.filter((it) => it.duplicateInfo?.isDuplicate);
   console.log(`✅ 预处理完成！待审清单已写入: ${res.manifestPath}`);
-  console.log(`   实际抽帧: ${res.metering.totalFrames} 张（总时长 ${res.metering.totalDurationSec}s）｜ 预计多模态用量: 约 ${res.metering.estTotalTokens} Token${res.metering.estNativePoints !== null ? `（约 ${res.metering.estNativePoints} 积分）` : ""}`);
+  console.log(`   实际抽帧: ${res.metering.totalFrames} 张 / 4×4 拼图 ${res.metering.totalSheets} 张（总时长 ${res.metering.totalDurationSec}s）｜ 预计多模态用量: 约 ${res.metering.estTotalTokens} Token${res.metering.estNativePoints !== null ? `（约 ${res.metering.estNativePoints} 积分）` : ""}`);
   if (dupItems.length > 0) {
     console.log(`🔁 发现 ${dupItems.length} 条重复上传素材（SHA-256 与历史完全一致，已零积分跳过抽帧）：`);
     for (const d of dupItems) console.log(d.duplicateInfo.proofText + "\n");
   }
-  console.log(`   下一步: 由当前 AI 客户端阅读清单中的关键帧与规则，输出判罚 JSON 后执行 finalize。\n`);
+  console.log(`   下一步: 由当前 AI 客户端看完清单中的每一张 4×4 拼图，按句输出带秒数的判罚 JSON（含 reviewedSheets）后执行 finalize。\n`);
 }
 
 async function cmdFinalize(positional, flags) {
@@ -229,11 +255,11 @@ async function cmdFinalize(positional, flags) {
     console.error("请指定有效的判罚 JSON 文件路径，例如: node src/cli.mjs finalize ./output/native-judgments.json");
     process.exit(1);
   }
-  const { config } = loadConfig(flags.config);
+  const { config } = loadRunConfig(flags);
   const bundle = loadRulesBundle(config);
   const judgments = JSON.parse(fs.readFileSync(inputJson, "utf8"));
   const res = finalizeNativeBatch(judgments, config, bundle, { outputDir: flags.output });
-  console.log("\n=== 🟢 [native 免配模式 · 第 2 步] 6 道机械护栏校验与报告生成完成 ===");
+  console.log("\n=== 🟢 [native 免配模式 · 第 2 步] 违禁词逐句扫描、机械护栏校验与报告生成完成 ===");
   console.log(`本次处理：🟢 通过 ${res.stats.pass} ｜ 🟡 灰色 ${res.stats.gray} ｜ 🔴 违规 ${res.stats.violation}${res.stats.silent ? ` ｜ 🔇 无声成品 ${res.stats.silent}` : ""}`);
   if (res.metering) console.log(formatPostAuditSummary(res.metering));
   console.log(`📄 单文件静态 HTML 报告: ${res.htmlPath}`);
@@ -247,14 +273,7 @@ async function cmdAudit(positional, flags) {
     process.exit(1);
   }
 
-  const { config } = loadConfig(flags.config);
-  if (flags.mode) {
-    if (!VALID_MODES.includes(flags.mode)) {
-      console.error(`❌ 不支持的模式 "${flags.mode}"，可选: ${VALID_MODES.join(" | ")}`);
-      process.exit(1);
-    }
-    config.mode = flags.mode;
-  }
+  const { config } = loadRunConfig(flags);
 
   // P0-4 Fix: Strict offline mode NEVER initiates network ffmpeg downloads
   const allowAutoFfmpeg = config.mode !== "strict" && !flags["no-auto-ffmpeg"];
@@ -284,7 +303,7 @@ async function cmdAudit(positional, flags) {
   const limit = flags.limit ? parseInt(flags.limit, 10) : 0;
   const selected = limit > 0 ? discovered.slice(0, limit) : discovered;
 
-  const plan = estimateAuditPlan(selected, config, { withVision: Boolean(flags["with-vision"]) });
+  const plan = estimateAuditPlan(selected, config, { withVision: wantVision(flags) });
   console.log("\n" + STANDARD_DISCLAIMER + "\n");
   console.log(`📋 审前确认：本次扫描 ${plan.count} 条（共发现 ${discovered.length} 条；重复素材将按 SHA-256 指纹零费用复用）｜ 模式: ${plan.mode} ｜ 规则更新时间: ${bundle.verifiedAt}`);
   console.log(formatPreAuditSummary(plan));
@@ -292,7 +311,7 @@ async function cmdAudit(positional, flags) {
 
   const run = await runBatchAudit(selected, config, bundle, {
     outputDir: outDir,
-    withVision: Boolean(flags["with-vision"]),
+    withVision: wantVision(flags),
     markSilent: Boolean(flags["mark-silent"]),
     ignoreSafelist: Boolean(flags["ignore-safelist"]),
     force: Boolean(flags.force),
@@ -301,9 +320,10 @@ async function cmdAudit(positional, flags) {
       const name = path.basename(file);
       if (stage === "start") process.stdout.write(`[${index}/${total}] 正在检测 ${name} ... `);
       else if (stage === "done") {
-        const icon = result.verdict === "violation" ? "🔴" : result.verdict === "gray" ? "🟡" : "🟢";
+        const icon = VERDICT_ICON[result.verdict] || "🟢";
         const dupTag = result.duplicateInfo?.isDuplicate ? ` 🔁重复#${result.duplicateInfo.duplicateCount}` : "";
         console.log(`${icon} ${result.verdict.toUpperCase()} [${result.rules.join(",")}]${result.silentNote ? " 🔇" : ""}${dupTag}`);
+        printTimeline(result.timeline);
       } else if (stage === "error") console.log(`❌ ERROR: ${result.evidence}`);
     },
   });
@@ -326,6 +346,58 @@ async function cmdAudit(positional, flags) {
   console.log(`🎬 启动本地交互审片台: node src/cli.mjs review --output "${run.outputDir}"\n`);
 
   if (run.stats.error > 0) process.exit(1);
+}
+
+function printTimeline(timeline) {
+  for (const f of timeline || []) {
+    const icon = f.whitelisted ? "🟢已放行" : VERDICT_ICON[f.verdict];
+    const approx = f.timeSource === "exact" || f.timeSec === null ? "" : "约";
+    console.log(`    ${icon} ${approx}${formatSec(f.timeSec)} [${f.ruleIds.join(",")}] ${f.quote} — ${f.suggestion || f.reason}`);
+  }
+}
+
+async function cmdAuditScript(positional, flags) {
+  const source = positional[0];
+  let raw;
+  if (flags.text !== undefined) raw = flags.text;
+  else if (source === "-") raw = fs.readFileSync(0, "utf8");
+  else if (source && fs.existsSync(source)) raw = fs.readFileSync(source, "utf8");
+  else throw new Error('请指定台词文件（.json / .srt / .txt）、用 - 从标准输入读取，或用 --text "台词内容"');
+
+  // JSON is detected by content so piped input works too; broken JSON must not be audited as if it were speech
+  const trimmed = raw.replace(/^\uFEFF/, "").trim();
+  const isJson = flags.text === undefined && (/\.json$/i.test(source || "") || /^(\{|\[\s*[{"\]])/.test(trimmed));
+  const input = isJson ? JSON.parse(trimmed) : trimmed;
+
+  const { config } = loadRunConfig(flags);
+  const bundle = loadRulesBundle(config);
+  const report = await auditScript(input, config, bundle, {
+    file: source && source !== "-" ? path.resolve(source) : "",
+    withLlm: Boolean(flags["with-llm"]),
+    durationSec: flags.duration ? Number(flags.duration) : 0,
+    releaseOnce: flags["release-once"] ? flags["release-once"].split("|").map((p) => p.trim()) : [],
+  });
+  let savedPath = "";
+  if (flags.output) {
+    const outDir = path.resolve(flags.output);
+    fs.mkdirSync(outDir, { recursive: true });
+    savedPath = path.join(outDir, "script-audit.json");
+    fs.writeFileSync(savedPath, JSON.stringify(report, null, 2), "utf8");
+  }
+  if (flags.json) {
+    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    return;
+  }
+  console.log(`\n=== 台词预审完成: ${VERDICT_ICON[report.verdict]} ${verdictLabel(report.verdict)} ===`);
+  console.log(`共 ${report.stats.lines} 句 ｜ 违规 ${report.stats.violation} ｜ 存疑 ${report.stats.gray} ｜ 已放行 ${report.stats.whitelisted}${report.timeEstimated ? " ｜ 秒数按语速估算" : ""}`);
+  printTimeline(report.timeline);
+  if (report.timeline.length === 0 || report.channelIssues.length > 0) console.log(`   ${report.evidence}`);
+  if (savedPath) console.log(`📄 JSON 报告: ${savedPath}`);
+  console.log("");
+}
+
+function verdictLabel(v) {
+  return v === "violation" ? "违规" : v === "gray" ? "灰色待复核" : "通过";
 }
 
 async function cmdIsolate(flags) {
@@ -360,6 +432,7 @@ async function main() {
   if (cmd === "prepare") return cmdPrepare(positional, flags);
   if (cmd === "finalize") return cmdFinalize(positional, flags);
   if (cmd === "audit") return cmdAudit(positional, flags);
+  if (cmd === "audit-script") return cmdAuditScript(positional, flags);
   if (cmd === "watch-diff") {
     const dir = positional[0];
     if (!dir) {
@@ -413,7 +486,7 @@ async function main() {
       process.exit(1);
     }
     const p = appendSafePhrase(phrase, "CLI人工确认", flags.note || "人工加白");
-    console.log(`✅ 已将「${phrase}」加入安全话术白名单: ${p}`);
+    console.log(`✅ 已将「${phrase}」永久加入安全话术白名单（只放行这句话，同片其他问题照常判）: ${p}`);
     return;
   }
   if (cmd === "allow-file") {

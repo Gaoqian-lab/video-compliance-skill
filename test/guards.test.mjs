@@ -293,7 +293,13 @@ test("ffmpeg bootstrap supports all 5 pinned OS/arch targets and rejects unsuppo
 test("metering calculates 3-mode estimates, API cost, and >5% time-variance explanations", () => {
   const litePlan = estimateBatchPlan([{ duration: 30 }, { duration: 45 }], { ...DEFAULT_CONFIG, mode: "lite" }, { probeDuration: false });
   assert.equal(litePlan.totalDurationSec, 75);
-  assert.equal(litePlan.totalFrames, 12);
+  assert.equal(litePlan.totalFrames, 300); // v0.4.0: 4fps => 30s*4 + 45s*4 (was 6 frames per video)
+  const legacyPlan = estimateBatchPlan(
+    [{ duration: 30 }, { duration: 45 }],
+    { ...DEFAULT_CONFIG, mode: "lite", media: { ...DEFAULT_CONFIG.media, sampling: "count", frames: 6 } },
+    { probeDuration: false }
+  );
+  assert.equal(legacyPlan.totalFrames, 12); // explicit opt-in keeps the old numbers
   assert.ok(litePlan.estCostRmb > 0);
   assert.ok(litePlan.estSeconds > 0);
   assert.ok(formatPreAuditSummary(litePlan).includes("审前预估质检耗时"));

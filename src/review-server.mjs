@@ -2,12 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { appendSafePhrase, appendSafelist, isLoopbackUrl, loadConfig, saveModeToConfig, STANDARD_DISCLAIMER, VALID_MODES } from "./config.mjs";
+import { appendSafePhrase, appendSafelist, isLoopbackUrl, loadConfig, loadRulesBundle, saveModeToConfig, STANDARD_DISCLAIMER, VALID_MODES } from "./config.mjs";
+import { verdictToZh } from "./engine.mjs";
 import { computeFileSha256, getFingerprintIndexPath, updateFingerprintDecision } from "./fingerprint.mjs";
 import { isolateSingleFile, validateSourceVideo } from "./isolate.mjs";
 import { checkFfmpeg } from "./media.mjs";
 import { formatPostAuditSummary } from "./metering.mjs";
 import { checkOllamaReachable, hasLocalWhisper, resolveApiKey } from "./providers/index.mjs";
+import { releaseFindings, resolveTimelineVerdict, summarizeTimeline } from "./timeline.mjs";
 import { getWatchLogPath, readWatchLog } from "./watch.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -124,6 +126,33 @@ function sanitizeTsvCell(v) {
   return String(v || "").replace(/[\t\r\n]+/g, " ").trim();
 }
 
+/**
+ * Releases one finding (once) or one phrase (permanent) and re-derives the item verdict from what is left.
+ * Unreleased findings and unfinished channels keep blocking the video.
+ */
+export function applyFindingRelease(item, { findingId = "", phrase = "", keywords = [] }) {
+  // Results written by v0.3 have no timeline: nothing proves the rest of the video is clean, so they stay unreleased
+  if (!Array.isArray(item.timeline) || item.timeline.length === 0) return { released: 0, remaining: 1 };
+  const { timeline, released } = releaseFindings(item.timeline, { findingId, phrase, keywords });
+  if (released > 0) {
+    const next = resolveTimelineVerdict(timeline, {
+      channelIssues: item.channelIssues || [],
+      hasVisualTrack: Boolean(item.visualReview),
+      visualStatus: item.visualReview?.status || "",
+    });
+    const summary = summarizeTimeline(timeline);
+    item.timeline = timeline;
+    item.verdict = next.verdict;
+    item.rules = next.rules;
+    item.quote = summary.quote;
+    item.fixHint = next.verdict === "pass" ? "" : summary.fixHint;
+    item.evidence =
+      [summary.evidence, item.channelIssues?.length ? `通道缺口: ${item.channelIssues.join("; ")}` : ""].filter(Boolean).join(" ｜ ") ||
+      "命中项已全部人工放行";
+  }
+  return { released, remaining: timeline.filter((f) => !f.whitelisted).length };
+}
+
 // Pure DOM rendering (ZERO innerHTML for untrusted data) + strict CSP
 const REVIEW_PAGE_HTML = `<!doctype html>
 <html lang="zh-CN">
@@ -152,6 +181,10 @@ const REVIEW_PAGE_HTML = `<!doctype html>
     .ev { font-size:13px; color:#e2e8f0; line-height:1.5; word-break:break-word; }
     .quote { background:#450a0a; color:#fecaca; padding:6px 10px; border-radius:6px; font-size:13px; }
     .fix { background:#172554; color:#bfdbfe; padding:6px 10px; border-radius:6px; font-size:13px; }
+    .tl { display:flex; flex-direction:column; gap:6px; }
+    .tl-row { border:1px solid #334155; border-left:3px solid var(--g); border-radius:6px; padding:6px 10px; font-size:12px; line-height:1.5; }
+    .tl-row.violation { border-left-color:var(--v); } .tl-row.released { border-left-color:var(--p); opacity:.6; }
+    .tl-row .pill { padding:2px 10px; font-size:12px; margin-right:6px; }
     .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; }
     button.act { border:none; padding:7px 12px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer; color:#fff; }
     .btn-pass { background:#16a34a; } .btn-safe { background:#0284c7; } .btn-iso { background:#dc2626; } .btn-phrase { background:#7c3aed; }
@@ -446,8 +479,10 @@ const REVIEW_PAGE_HTML = `<!doctype html>
         if (it.duplicateInfo && it.duplicateInfo.isDuplicate) {
           card.appendChild(el('div', 'dup-box', it.duplicateInfo.proofText || ''));
         }
-        if (it.quote) card.appendChild(el('div', 'quote', '逐字引文：「' + it.quote + '」'));
-        if (it.fixHint) card.appendChild(el('div', 'fix', '修改建议：' + it.fixHint));
+        const hasTimeline = Boolean(it.timeline && it.timeline.length);
+        if (hasTimeline) card.appendChild(renderTimeline(it, vid));
+        if (!hasTimeline && it.quote) card.appendChild(el('div', 'quote', '逐字引文：「' + it.quote + '」'));
+        if (!hasTimeline && it.fixHint) card.appendChild(el('div', 'fix', '修改建议：' + it.fixHint));
 
         const actions = el('div', 'actions');
         if (it.duplicateInfo && it.duplicateInfo.proofText) {
@@ -455,7 +490,7 @@ const REVIEW_PAGE_HTML = `<!doctype html>
           bDup.addEventListener('click', () => copyText(it.duplicateInfo.proofText, bDup, '✅ 铁证已复制'));
           actions.appendChild(bDup);
         }
-        const bPass = el('button', 'act btn-pass', '✅ 改判通过');
+        const bPass = el('button', 'act btn-pass', '✅ 整条视频改判通过');
         bPass.addEventListener('click', () => decide(it.id, 'pass'));
         actions.appendChild(bPass);
 
@@ -463,9 +498,9 @@ const REVIEW_PAGE_HTML = `<!doctype html>
         bSafe.addEventListener('click', () => decide(it.id, 'safelist'));
         actions.appendChild(bSafe);
 
-        if (it.quote) {
+        if (!hasTimeline && it.quote) {
           const bPhrase = el('button', 'act btn-phrase', '💬 把此引文加入安全话术白名单');
-          bPhrase.addEventListener('click', () => allowPhrase(it));
+          bPhrase.addEventListener('click', () => allowPhrase(it, it.quote));
           actions.appendChild(bPhrase);
         }
 
@@ -477,6 +512,49 @@ const REVIEW_PAGE_HTML = `<!doctype html>
         if (it.reviewNote) card.appendChild(el('div', 'status-msg', it.reviewNote));
         grid.appendChild(card);
       }
+    }
+
+    const CHANNEL_LABEL = { audio: '口播', ocr: '字幕', visual: '画面' };
+
+    function renderTimeline(it, vid) {
+      const box = el('div', 'tl');
+      for (const f of it.timeline || []) {
+        const row = el('div', 'tl-row ' + (f.whitelisted ? 'released' : f.verdict));
+        const hasTime = typeof f.timeSec === 'number';
+        const jump = el('button', 'pill', hasTime ? '▶ ' + (f.timeSource === 'exact' ? '' : '约 ') + f.timeSec.toFixed(2) + 's' : '未定位');
+        jump.disabled = !hasTime;
+        jump.addEventListener('click', () => { vid.currentTime = f.timeSec; vid.play(); });
+        row.appendChild(jump);
+        const state = f.whitelisted ? (f.whitelistScope === 'once' ? '已放行·仅本条' : '已放行·永久白名单') : (f.verdict === 'violation' ? '违规' : '存疑');
+        const channels = (f.channels || [f.channel]).map(c => CHANNEL_LABEL[c] || c).join('+');
+        row.appendChild(el('strong', '', state + ' ｜ ' + channels + ' ｜ ' + (f.ruleIds || [f.ruleId]).join(',')));
+        row.appendChild(el('div', '', f.quote || ''));
+        row.appendChild(el('div', '', '原因：' + (f.reason || '')));
+        if (f.suggestion) row.appendChild(el('div', '', '怎么改：' + f.suggestion));
+        if (!f.whitelisted) {
+          const once = el('button', 'pill', '✅ 只放行这一条');
+          once.addEventListener('click', () => releaseOne(it.id, f.id));
+          row.appendChild(once);
+          if (f.channel !== 'visual' && f.quote) {
+            const forever = el('button', 'pill', '💬 永久加白这句');
+            forever.addEventListener('click', () => allowPhrase(it, f.quote));
+            row.appendChild(forever);
+          }
+        }
+        box.appendChild(row);
+      }
+      return box;
+    }
+
+    async function releaseOne(id, findingId) {
+      const res = await fetch('/api/decide', {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ id, action: 'release_finding', findingId })
+      });
+      const j = await res.json();
+      if (!res.ok) return alert(j.error || '操作失败');
+      await load();
     }
 
     async function decide(id, action) {
@@ -491,8 +569,8 @@ const REVIEW_PAGE_HTML = `<!doctype html>
       await load();
     }
 
-    async function allowPhrase(it) {
-      const phrase = prompt('确认将以下话术加入永久安全白名单（后续同类话术自动放行）：', it.quote);
+    async function allowPhrase(it, quote) {
+      const phrase = prompt('确认将以下话术加入永久安全白名单（以后所有视频只放行这句话，同片其他问题照常保留）：', quote);
       if (!phrase) return;
       const res = await fetch('/api/decide', {
         method: 'POST',
@@ -747,25 +825,43 @@ export function startReviewServer({ outputDir, port = 8911, configPath = null })
         const safeEv = sanitizeTsvCell(item.evidence);
         const safeFile = sanitizeTsvCell(item.file);
 
+        const shaTag = item.sha256 ? `SHA256:${item.sha256}` : "";
+
         if (body.action === "pass") {
           item.verdict = "pass";
           item.reviewNote = `已人工复核放行 (${ts})`;
-          fs.appendFileSync(ledgerPath, [ts, "通过", "HUMAN_REVIEW_PASS", `人工复核放行｜原证据: ${safeEv}`, safeFile, ""].join("\t") + "\n", "utf8");
-          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["HUMAN_REVIEW_PASS"], evidence: item.reviewNote, file: item.file });
+          fs.appendFileSync(ledgerPath, [ts, "通过", "HUMAN_REVIEW_PASS", `人工复核放行｜原证据: ${safeEv}`, safeFile, shaTag].join("\t") + "\n", "utf8");
+          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["HUMAN_REVIEW_PASS"], evidence: item.reviewNote, file: item.file, humanDecided: true });
         } else if (body.action === "safelist") {
           appendSafelist(item.file);
           item.verdict = "pass";
           item.reviewNote = `已放行并加入文件白名单 (${ts})`;
-          fs.appendFileSync(ledgerPath, [ts, "通过", "SAFELIST_CONFIRMED", `人工放行并加白文件｜原证据: ${safeEv}`, safeFile, ""].join("\t") + "\n", "utf8");
-          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["SAFELIST_CONFIRMED"], evidence: item.reviewNote, file: item.file });
+          fs.appendFileSync(ledgerPath, [ts, "通过", "SAFELIST_CONFIRMED", `人工放行并加白文件｜原证据: ${safeEv}`, safeFile, shaTag].join("\t") + "\n", "utf8");
+          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["SAFELIST_CONFIRMED"], evidence: item.reviewNote, file: item.file, humanDecided: true });
         } else if (body.action === "allow_phrase") {
           const phrase = sanitizeTsvCell(body.phrase || item.quote || "");
           if (!phrase) return sendJson(res, 400, { error: "安全话术不能为空" });
           appendSafePhrase(phrase, item.fileName, "审片台人工确认合规");
-          item.verdict = "pass";
-          item.reviewNote = `已将「${phrase}」加入安全话术白名单并放行 (${ts})`;
-          fs.appendFileSync(ledgerPath, [ts, "通过", "USER_SAFE_PHRASE", `安全话术加白「${phrase}」｜原证据: ${safeEv}`, safeFile, ""].join("\t") + "\n", "utf8");
-          updateFingerprintDecision(absOut, item.sha256, { verdict: "pass", rules: ["USER_SAFE_PHRASE"], evidence: item.reviewNote, file: item.file });
+          const { config } = loadConfig(configPath);
+          const keywords = Object.values(loadRulesBundle(config).keywordsByRule).flat();
+          const { released, remaining } = applyFindingRelease(item, { phrase, keywords });
+          item.reviewNote =
+            released > 0
+              ? `已将「${phrase}」永久加白，放行 ${released} 条，剩余 ${remaining} 条未放行 (${ts})`
+              : `已将「${phrase}」永久加白；本条结果未能按句定位，整片结论不变，请用 --force 重审 (${ts})`;
+          // P1-08 Fix: Preserve full SHA-256 in the ledger column so batch isolation never loses file identity.
+          fs.appendFileSync(ledgerPath, [ts, verdictToZh(item.verdict), sanitizeTsvCell(item.rules.join(",")), `安全话术永久加白「${phrase}」｜剩余 ${remaining} 条｜原证据: ${safeEv}`, safeFile, shaTag].join("\t") + "\n", "utf8");
+          const hasOnce = Array.isArray(item.timeline) && item.timeline.some((f) => f?.whitelisted && f?.whitelistScope === "once");
+          if (!hasOnce) {
+            updateFingerprintDecision(absOut, item.sha256, { verdict: item.verdict, rules: item.rules, evidence: item.reviewNote, file: item.file, timeline: item.timeline });
+          }
+        } else if (body.action === "release_finding") {
+          const { released, remaining } = applyFindingRelease(item, { findingId: String(body.findingId || "") });
+          if (released === 0) return sendJson(res, 404, { error: "未找到可放行的命中项" });
+          item.reviewNote = `本次单条放行 ${body.findingId}，剩余 ${remaining} 条未放行（未写入永久白名单） (${ts})`;
+          // P0-05 Fix: One-off release stays scoped to this review item & ledger only; NEVER overwrite shared fingerprint cache!
+          // P1-08 Fix: Preserve full SHA-256 in the ledger column so batch isolation keeps hash verification.
+          fs.appendFileSync(ledgerPath, [ts, verdictToZh(item.verdict), sanitizeTsvCell(item.rules.join(",")), `本次单条放行 ${sanitizeTsvCell(body.findingId)}｜剩余 ${remaining} 条｜原证据: ${safeEv}`, safeFile, shaTag].join("\t") + "\n", "utf8");
         } else if (body.action === "isolate") {
           if (body.confirmed !== true) {
             return sendJson(res, 400, { error: "隔离操作需要显式确认 (confirmed: true)" });

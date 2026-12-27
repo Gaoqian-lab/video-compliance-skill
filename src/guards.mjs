@@ -17,9 +17,14 @@ export function foldTradSimp(text) {
 }
 
 export function normalizeText(text) {
-  return foldTradSimp(text)
+  // NFKC folds full-width digits/letters/percent signs so "１００％" and "100%" compare equal.
+  // Strip invisible formatting/zero-width chars (e.g. U+200B) so "杀\u200b菌" cannot evade prescan.
+  // Keep decimal points between digits ("1.00%") so they are never collapsed into "100%".
+  return foldTradSimp(String(text || "").normalize("NFKC"))
     .replace(/\[模糊\]/g, "")
-    .replace(/[\s\u3000,，。、.；;：:!！?？"'“”‘’·…—\-_/\\()（）【】\[\]]/g, "")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/(?<!\d)\.(?!\d)|(?<=\d)\.(?!\d)|(?<!\d)\.(?=\d)/g, "")
+    .replace(/[\s\u3000,，。、；;：:!！?？"'“”‘’·…—\-_/\\()（）【】\[\]]/g, "")
     .toLowerCase();
 }
 
@@ -77,6 +82,79 @@ export function checkSilentFinishedVideo(audioInfo, isFinishedVideo, thresholds 
   return { flagged: false, note: "" };
 }
 
+/** All [start, end) spans of `needle` inside `hay` (both must already be normalized). */
+export function findSpans(hay, needle) {
+  const spans = [];
+  if (!hay || !needle) return spans;
+  let i = hay.indexOf(needle);
+  while (i >= 0) {
+    spans.push([i, i + needle.length]);
+    i = hay.indexOf(needle, i + 1);
+  }
+  return spans;
+}
+
+function isCovered(span, covers) {
+  return covers.some(([a, b]) => a <= span[0] && span[1] <= b);
+}
+
+/**
+ * Finds the allowlisted phrase that releases ONE quote, or null.
+ * A quote is released only when the phrase really accounts for it:
+ *  - every violation keyword inside the quote sits inside an allowlisted phrase, and
+ *  - the allowlisted phrases make up at least half of the quote;
+ *  - a quote shorter than the phrase must actually occur inside that full phrase in the transcript.
+ */
+export function findSafePhraseMatch(quote, safePhrases = [], { keywords = [], contextText = "" } = {}) {
+  const quoteNorm = normalizeText(quote);
+  if (!quoteNorm) return null;
+  const contextNorm = normalizeText(contextText);
+  const coverSpans = [];
+  let firstCover = null;
+  for (const sp of safePhrases) {
+    const spNorm = normalizeText(sp?.phrase);
+    if (!spNorm) continue;
+    if (spNorm === quoteNorm) return sp;
+    if (spNorm.includes(quoteNorm)) {
+      const outside = contextNorm.split(spNorm).join("\n");
+      if (!contextNorm || (contextNorm.includes(spNorm) && !outside.includes(quoteNorm))) return sp;
+      continue;
+    }
+    const spans = findSpans(quoteNorm, spNorm);
+    if (spans.length > 0) {
+      coverSpans.push(...spans);
+      firstCover = firstCover || sp;
+    }
+  }
+  if (!firstCover) return null;
+  const leaked = keywords.some((k) => findSpans(quoteNorm, normalizeText(k)).some((s) => !isCovered(s, coverSpans)));
+  if (leaked) return null;
+  let covered = 0;
+  for (let i = 0; i < quoteNorm.length; i++) {
+    if (isCovered([i, i + 1], coverSpans)) covered++;
+  }
+  return covered * 2 >= quoteNorm.length ? firstCover : null;
+}
+
+/** True when OCR dropped a leading negation that the voiceover clearly contains (e.g. "零添加X" -> "添加X"). */
+export function isNegationTruncated(quoteNorm, asrNorm) {
+  if (!quoteNorm || quoteNorm.length < 2 || !asrNorm) return false;
+  if (/^(零|不|无|非|没|未|杜绝|拒绝)/.test(quoteNorm)) return false;
+  const esc = quoteNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:零|不|无|非|没|未|杜绝|拒绝)${esc}`).test(asrNorm);
+}
+
+/**
+ * Hard guard: a video with a visual track can never be "pass" until its frames were fully reviewed.
+ * `visualStatus` must be exactly "completed"; anything else (skipped / failed / partial / disabled) caps at gray.
+ */
+export function enforceVisualReview({ verdict, rules = [], hasVisualTrack = true, visualStatus = "" }) {
+  if (!hasVisualTrack || visualStatus === "completed" || verdict !== "pass") {
+    return { verdict, rules: [...rules], capped: false };
+  }
+  return { verdict: "gray", rules: [...new Set([...rules, "VISUAL_UNREVIEWED"])], capped: true };
+}
+
 export function applyMechanicalGuards({
   rawJudge,
   ocrText = "",
@@ -84,6 +162,8 @@ export function applyMechanicalGuards({
   keywordsByRule = {},
   safeLabelPatterns = [],
   safePhrases = [],
+  // true = this judgment is one entry of a timeline; its siblings are judged separately by the caller
+  singleItem = false,
 }) {
   const allKeywords = Object.values(keywordsByRule).flat();
   const strongKeywords = allKeywords.filter((k) => String(k).length >= 2);
@@ -109,29 +189,31 @@ export function applyMechanicalGuards({
   const quoteNorm = normalizeText(quote);
   const asrNorm = normalizeText(asrTrim);
 
-  // Guard 0: User-confirmed safe phrase allowlist
+  // Guard 0: User-confirmed safe phrase allowlist (releases THIS quote only, never the whole video)
   if (verdict !== "pass" && quoteNorm && safePhrases.length > 0) {
-    const matchedSafe = safePhrases.find((sp) => {
-      const spNorm = normalizeText(sp.phrase);
-      return spNorm && (quoteNorm.includes(spNorm) || spNorm.includes(quoteNorm));
-    });
+    const matchedSafe = findSafePhraseMatch(quote, safePhrases, { keywords: strongKeywords, contextText: combinedRaw });
     if (matchedSafe) {
-      verdict = "pass";
       rules = ["USER_SAFE_PHRASE"];
       guardTags.push(`白名单话术放行:${matchedSafe.phrase}`);
+      const safeSpans = safePhrases.flatMap((sp) => findSpans(combinedNorm, normalizeText(sp.phrase)));
+      const otherHit =
+        !singleItem &&
+        strongKeywords.find((k) => findSpans(combinedNorm, normalizeText(k)).some((s) => !isCovered(s, safeSpans)));
+      if (otherHit) {
+        verdict = "gray";
+        rules.push("OTHER_HITS_PENDING");
+        guardTags.push(`同片仍有未放行命中:${otherHit}`);
+      } else {
+        verdict = "pass";
+      }
     }
   }
 
   // Guard 1: Negation prefix OCR truncation protection (e.g. OCR dropped "零" from "零添加")
-  if (verdict === "violation" && quoteNorm.length >= 2 && asrNorm) {
-    const startsWithNeg = /^(零|不|无|非|没|未|杜绝|拒绝)/.test(quoteNorm);
-    const esc = quoteNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const negRe = new RegExp(`(?:零|不|无|非|没|未|杜绝|拒绝)${esc}`);
-    if (!startsWithNeg && negRe.test(asrNorm)) {
-      verdict = "pass";
-      rules = ["NEG_OCR_TRUNC"];
-      guardTags.push("OCR否定词截断保护");
-    }
+  if (verdict === "violation" && isNegationTruncated(quoteNorm, asrNorm)) {
+    verdict = "pass";
+    rules = ["NEG_OCR_TRUNC"];
+    guardTags.push("OCR否定词截断保护");
   }
 
   // Guard 2: Verbatim quote verification (supports Traditional/Simplified folding & whitespace tolerance)

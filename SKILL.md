@@ -1,9 +1,9 @@
 ---
 name: "video-compliance-guard"
-description: "电商短视频合规审核与违禁词预审工具 v0.3.0（经过 2,100+ 条真实电商带货视频实测打磨，近 4,000 次审核与人工复核迭代）。“标准规则库+自定义规则库”越用越贴合真实业务口径；支持免配 API Key 的 WorkBuddy 原生模式、云端 API 批量模式与 100% 本地离线严苛模式三档自由切换，内置盲审防幻觉、6 道机械护栏防误杀、成品无声检测与本地交互审片台。当用户提到“视频审核”、“合规审核”、“合规预审”、“违禁词”、“极限词”、“广告法”、“抖音带货”、“千川素材”、“投流风控”、“带货视频检测”、“无声检测”时使用。"
+description: "电商短视频合规审核与违禁词预审工具 v0.4.0（经过 2,100+ 条真实电商带货视频实测打磨，近 4,000 次审核与人工复核迭代）。“标准规则库+自定义规则库”越用越贴合真实业务口径；支持免配 API Key 的 WorkBuddy 原生模式、云端 API 批量模式与 100% 本地离线严苛模式三档自由切换，默认每秒抽 4 帧、程序逐句扫违禁词、违规点按秒定位，也能不带视频直接预审台词脚本；内置盲审防幻觉、机械护栏防误杀、成品无声检测与本地交互审片台。当用户提到“视频审核”、“台词预审”、“脚本审核”、“合规审核”、“合规预审”、“违禁词”、“极限词”、“广告法”、“抖音带货”、“千川素材”、“投流风控”、“带货视频检测”、“无声检测”时使用。"
 ---
 
-# Video Compliance Guard v0.3.0（短视频合规预审技能）
+# Video Compliance Guard v0.4.0（短视频合规预审技能）
 
 > **实战沉淀**：经过 **2,100+ 条真实电商素材实测打磨，近 4,000 次审核与人工复核迭代**（开发与实测环境：**macOS Apple Silicon arm64**）  
 > **规则库核验更新时间**：`2026-12-21`（规则库永久免费，不定期同步更新）  
@@ -15,7 +15,7 @@ description: "电商短视频合规审核与违禁词预审工具 v0.3.0（经�
 
 当用户**首次**拖入视频或指定目录，且当前工作目录尚无 `compliance.config.json` 时，先用下面这段简洁选项引导用户选择模式（用户直接回复数字或说“直接审”时，默认走 **1. 原生免配模式**）：
 
-> 欢迎使用 **电商短视频合规预审 v0.3.0**，请选择审核模式（默认推荐 **1**，直接回复数字即可）：
+> 欢迎使用 **电商短视频合规预审 v0.4.0**，请选择审核模式（默认推荐 **1**，直接回复数字即可）：
 > 1. **原生免配模式（`native` · 推荐小白）**：无需任何 API Key，直接用当前客户端（如 WorkBuddy）自带的多模态模型审核（消耗当前客户端积分），8GB 电脑开箱即用。
 > 2. **云端 API 批量模式（`lite` · 适合 20 条以上批量）**：使用你自己配置的云端 OpenAI 兼容接口（如 DeepSeek / 通义千问），全自动批跑、省客户端积分。
 > 3. **本地离线严苛模式（`strict` · 零费用不出内网）**：使用本机 Ollama + `whisper-cli` 100% 离线运行（建议 ≥16GB 内存）。
@@ -52,9 +52,29 @@ node src/cli.mjs mode native   # 或 lite / strict
    node src/cli.mjs prepare "<视频路径或待审文件夹>" --output "./output"
    ```
 2. **第 2 步（宿主 Agent 盲审两段式，消耗当前客户端积分）**：
-   - 读取 `./output/native-prepare.json`，获取每个视频的 `frames` 截图路径、本地已有 `asrText` 与内置 `rulesSummary`、`safePhrases`；
-   - **盲审原则**：先逐帧纯转写画面可见文字（不带规则词表，禁止脑补），再结合口播文本对照规则清单做出判定，输出标准 JSON 文件 `./output/native-judgments.json`（每条含 `id`, `file`, `ocrText`, `asrText`, `verdict`, `rules`, `quote`, `evidence`, `fixHint`）。
-3. **第 3 步（强制过 6 道代码级机械护栏 + 自动出报告与台账）**：
+   - 读取 `./output/native-prepare.json`。每个视频有 `sheets`（4×4 拼图，每张 16 格 = 4 秒，`times` 是每格秒数，格子上方黑条里的黄色数字也是秒数）、`frames`（逐帧原图，拼图看不清时再翻）、`asrSegments` / `asrText`、`rulesSummary`（`visual: true` 的是画面红线规则）与 `safePhrases`；
+   - **必须看完每一张拼图**，并在 `reviewedSheets` 里如实填写看过的拼图序号。少看一张、没填 `visionVerdict`，程序都会把整片压到 `gray`，不可能判 `pass`；
+   - **盲审原则**：先逐格纯转写画面可见文字（不带规则词表，禁止脑补），再结合口播对照规则逐句判定，**每个问题句单独一条**；
+   - 输出 `./output/native-judgments.json`：
+   ```json
+   {
+     "batchId": "照抄清单里的 batchId",
+     "items": [{
+       "id": "native_1_xxx",
+       "ocrStatus": "completed",
+       "ocrSegments": [{ "startSec": 1.25, "endSec": 2.5, "text": "逐字转写", "layer": "subtitle" }],
+       "asrStatus": "completed",
+       "asrSegments": [{ "startSec": 0, "endSec": 2.1, "text": "逐字口播" }],
+       "verdict": "violation",
+       "findings": [{ "timeSec": 1.25, "channel": "ocr", "verdict": "violation", "rules": ["R3"], "quote": "逐字原文", "evidence": "原因", "fixHint": "替换说法" }],
+       "visionVerdict": "pass",
+       "visionFindings": [],
+       "reviewedSheets": [1, 2, 3]
+     }]
+   }
+   ```
+   - `ocrStatus` / `asrStatus` 确认没有文字或没有口播时填 `confirmed_empty`；`layer` 用 `subtitle` / `package`（包装印刷字）/ `other`；清单里已有 `asrSegments` 且无需更正时可省略口播字段。
+3. **第 3 步（程序逐句扫违禁词 + 机械护栏 + 自动出报告与台账）**：
    ```bash
    node src/cli.mjs finalize "./output/native-judgments.json" --output "./output"
    ```
@@ -65,8 +85,18 @@ node src/cli.mjs mode native   # 或 lite / strict
 node src/cli.mjs audit "<视频路径或待审文件夹>" --mode lite --output "./output"
 
 # 本地离线严苛模式（Ollama + whisper-cli，严禁外传音频）
-node src/cli.mjs audit "<视频路径或待审文件夹>" --mode strict --with-vision --output "./output"
+node src/cli.mjs audit "<视频路径或待审文件夹>" --mode strict --output "./output"
 ```
+- 默认每秒抽 4 帧并做画面红线审核；`--fps N` 可改抽帧密度，`--no-vision` 可跳过画面红线（跳过后整片最高只能是 🟡 灰色）。注意：单条耗时与视觉调用成本随视频时长和 `fps` 线性增长（如 3 分钟视频 ≈ 45 张 4×4 拼图），长视频建议先执行 `estimate` 预估或按需调低 `--fps`。
+- 外部违禁词表：任一审核命令加 `--forbidden-words <forbidden_words_registry.json>`，或写进配置 `forbiddenWordsPath`，或放到 `~/.video-compliance-guard/forbidden_words_registry.json` 自动加载。
+
+### 分支 C：只审台词 / 脚本（不需要视频文件）
+```bash
+node src/cli.mjs audit-script "<台词.json|.srt|.txt>" --json              # 零费用，程序逐句扫词
+node src/cli.mjs audit-script "<台词.json>" --with-llm --mode lite --json  # 再加一遍文本模型语义判罚
+```
+- 台词 JSON 写法：`{"segments":[{"startSec":0,"endSec":2.5,"text":"第一句"}]}`；没有秒数时按语速估算，并标 `timeSource: "estimated"`。
+- 不加 `--with-llm` 时，`pass` 只表示没有违禁词，不代表语义合规（报告里 `channels.semantic` 为 `skipped`）。
 
 ---
 
@@ -74,11 +104,11 @@ node src/cli.mjs audit "<视频路径或待审文件夹>" --mode strict --with-v
 
 1. 向用户汇报红绿灯统计（🟢通过 / 🟡灰色待复核 / 🔴高风险违规），若含 🔇 成品无声音提醒须单独点出。
 2. 提供单文件静态报告：`./output/compliance-report.html`（双击即可打开）。
-3. 启动本地可视化交互审片台（播片、一键放行/加白/隔离、右上角可切换三档模式）：
+3. 启动本地可视化交互审片台（播片、点秒数直跳违规点、逐条放行/永久加白/隔离、右上角可切换三档模式）：
    ```bash
    node src/cli.mjs review --output "./output"
    ```
-4. 自然语言加白（存放于 `~/.video-compliance-guard/`，不污染技能仓库）：
+4. 自然语言加白（**永久**生效，存放于 `~/.video-compliance-guard/`，不污染技能仓库；只放行这句话本身，同片其他问题照常判。只想放行一次时，用审片台的「只放行这一条」或 `audit-script --release-once`）：
    ```bash
    node src/cli.mjs allow-phrase "<安全话术>" --note "<原因>"
    node src/cli.mjs allow-file "<视频绝对路径>"

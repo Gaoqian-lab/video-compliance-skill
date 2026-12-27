@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PKG_ROOT = path.resolve(__dirname, "..");
+export const ENGINE_VERSION = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")).version;
 
 export const STANDARD_DISCLAIMER =
   "免责声明：本技能内置规则库基于公开的中国大陆相关法律法规（《广告法》《反不正当竞争法》《互联网广告管理办法》《明码标价和禁止价格欺诈规定》《直播电商监督管理办法》等）及主流平台公开规则整理，仅作投前合规参考建议，不构成法律意见或过审保证；实际判定请一律以执法机构认定、平台治理规则及社会公众舆论为准。" +
@@ -17,10 +19,17 @@ export const DEFAULT_CONFIG = {
   region: "cn-general",
   platform: "cn-douyin-ecommerce",
   outputDir: "./output",
+  // Optional external forbidden-word registry (string or array of paths, forbidden_words_registry.json format)
+  forbiddenWordsPath: "",
   media: {
-    frames: 6,
-    frameWidth: 1280,
-    visionFrameWidth: 720,
+    sampling: "fps", // "fps" (dense, default) | "count" (legacy: `frames` pictures for the whole video)
+    fps: 4, // one frame every 0.25s
+    contactSheet: true, // 16 frames (4s) per 4x4 sheet with a burned-in clock
+    denseFrameWidth: 720,
+    sheetCellWidth: 480,
+    sheetsPerCall: 2,
+    frames: 6, // only used when sampling = "count"
+    frameWidth: 1280, // only used when sampling = "count"
     silenceMeanDb: -55,
     silenceMaxDb: -50,
     finishedDirHint: "成品",
@@ -47,6 +56,7 @@ export const DEFAULT_CONFIG = {
       apiBaseUrl: "https://api.siliconflow.cn/v1",
       apiKeyEnv: "SILICONFLOW_API_KEY",
       apiModel: "FunAudioLLM/SenseVoiceSmall",
+      responseFormat: "", // set to "verbose_json" if your ASR endpoint supports sentence timestamps
       language: "zh",
     },
     ollama: {
@@ -66,6 +76,7 @@ export const DEFAULT_CONFIG = {
     asrPerMinute: 0.0,
     nativePointsPer10kTokens: null,
     tokensPerImage: 765,
+    tokensPerSheet: 1600,
   },
 };
 
@@ -160,6 +171,48 @@ function readJsonIfExists(p) {
   return JSON.parse(fs.readFileSync(p, "utf8"));
 }
 
+/**
+ * Parses a forbidden-word registry. Accepts { rules: [{ word, category, severity, safe_replacement, status }] },
+ * a plain array of such objects, or a plain array of strings. Inactive entries are skipped.
+ */
+export function parseForbiddenRegistry(data, label = "forbidden words") {
+  const list = Array.isArray(data) ? data : data?.rules || data?.words || data?.items;
+  if (!Array.isArray(list)) throw new Error(`违禁词表格式无效（应包含 rules 数组）: ${label}`);
+  const out = [];
+  for (const it of list) {
+    const word = String((typeof it === "string" ? it : it?.word) || "").trim();
+    if (!word) continue;
+    if (it.status && !/^(active|enabled)$/i.test(String(it.status))) continue;
+    out.push({
+      word,
+      category: String(it.category || ""),
+      verdict: /^(warn|warning|gray|grey|review|notice|info|suggest)$/i.test(String(it.severity || "")) ? "gray" : "violation",
+      replacement: String(it.safe_replacement || it.replacement || ""),
+      source: String(it.source || ""),
+    });
+  }
+  return out;
+}
+
+export function loadForbiddenWords(config) {
+  const explicit = [process.env.VCG_FORBIDDEN_WORDS, ...[].concat(config?.forbiddenWordsPath || [])].filter(Boolean);
+  const userFile = path.join(getUserRulesDir(), "forbidden_words_registry.json");
+  const files = explicit.map((p) => path.resolve(p));
+  for (const p of files) {
+    // An explicitly configured list that cannot be read must stop the audit, not weaken it silently
+    if (!fs.existsSync(p)) throw new Error(`未找到指定的外部违禁词表: ${p}`);
+  }
+  if (fs.existsSync(userFile)) files.push(userFile);
+  const uniqueFiles = [...new Set(files)];
+  const words = new Map();
+  for (const p of uniqueFiles) {
+    for (const w of parseForbiddenRegistry(JSON.parse(fs.readFileSync(p, "utf8")), p)) {
+      if (!words.has(w.word)) words.set(w.word, w);
+    }
+  }
+  return { words: [...words.values()], files: uniqueFiles };
+}
+
 export function loadRulesBundle(config) {
   const rulesDir = path.join(PKG_ROOT, "rules");
   assertSafePackId(config.region, "region");
@@ -224,6 +277,18 @@ export function loadRulesBundle(config) {
     rulesById[r.id] = r;
   }
 
+  const forbidden = loadForbiddenWords(config);
+  if (forbidden.words.length > 0) {
+    keywordsByRule.FW_REGISTRY = forbidden.words.map((w) => w.word);
+    rulesById.FW_REGISTRY = { id: "FW_REGISTRY", name: "外部违禁词表", severity: "violation", fixHint: "" };
+  }
+  // P1-06 Fix: Include safePhrases in lexiconHash so adding/removing allowlist phrases invalidates stale cache entries.
+  const lexiconHash = crypto
+    .createHash("sha256")
+    .update(JSON.stringify([rules, forbidden.words, safePhrases.map((p) => p.phrase).sort()]))
+    .digest("hex")
+    .slice(0, 12);
+
   return {
     rules,
     rulesById,
@@ -231,6 +296,9 @@ export function loadRulesBundle(config) {
     safeLabelPatterns: safeLabelPatterns.map((p) => new RegExp(p)),
     safePhrases,
     safelist,
+    forbiddenWords: forbidden.words,
+    forbiddenWordFiles: forbidden.files,
+    lexiconHash,
     sources,
     packNames,
     packFreshness,

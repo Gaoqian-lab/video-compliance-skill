@@ -98,7 +98,13 @@ export function buildDuplicateProofText({
   ].join("\n");
 }
 
-export function canReuseFingerprint(entry, { rulesVerifiedAt = "", withVision = false } = {}) {
+const HUMAN_DECISION_RULES = ["HUMAN_REVIEW_PASS", "SAFELIST_CONFIRMED"];
+
+/**
+ * `auditProfile` (engine version + sampling + lexicon) is only enforced when the caller passes one.
+ * It keeps conclusions made with 6 frames / an older word list from being reused by the 4fps engine.
+ */
+export function canReuseFingerprint(entry, { rulesVerifiedAt = "", withVision = false, auditProfile = "", ignoreSafelist = false } = {}) {
   if (!entry) return false;
   const verdict = entry.latestVerdict || entry.firstVerdict;
   if (!["pass", "gray", "violation"].includes(verdict)) return false;
@@ -106,6 +112,27 @@ export function canReuseFingerprint(entry, { rulesVerifiedAt = "", withVision = 
   if (rulesVerifiedAt && entry.latestRulesVerifiedAt !== rulesVerifiedAt) {
     return false;
   }
+  // P0-05 Fix: Never reuse a fingerprint whose timeline contains one-off ("once") releases.
+  if (
+    entry.latestHasOnceRelease === true ||
+    (Array.isArray(entry.latestTimeline) && entry.latestTimeline.some((f) => f?.whitelisted && f?.whitelistScope === "once"))
+  ) {
+    return false;
+  }
+  // P1-06 Fix: Honor --ignore-safelist before reusing a cached safelist approval.
+  if (ignoreSafelist && (entry.latestRules || []).includes("SAFELIST_CONFIRMED")) {
+    return false;
+  }
+  // P1-06 Fix: Trust explicit `latestHumanDecided` provenance instead of trusting model-forged rule ID strings.
+  const hasHumanOverrideOccurrence =
+    Array.isArray(entry.occurrences) && entry.occurrences.some((o) => o?.type === "human_override");
+  const humanDecided =
+    entry.latestHumanDecided === true ||
+    (entry.latestHumanDecided === undefined &&
+      hasHumanOverrideOccurrence &&
+      (entry.latestRules || []).some((r) => HUMAN_DECISION_RULES.includes(r)));
+  if (humanDecided) return true;
+  if (auditProfile && entry.latestAuditProfile !== auditProfile) return false;
   if (withVision && !entry.latestWithVision) {
     return false;
   }
@@ -126,6 +153,8 @@ export function checkDuplicateFile(filePath, index, options = {}) {
     canReuseFingerprint(existing, {
       rulesVerifiedAt: options.rulesVerifiedAt || "",
       withVision: Boolean(options.withVision),
+      auditProfile: options.auditProfile || "",
+      ignoreSafelist: Boolean(options.ignoreSafelist),
     });
   const proofText = buildDuplicateProofText({
     currentFile: abs,
@@ -181,6 +210,8 @@ export function recordAuditFingerprint(index, entry) {
       latestEvidence: String(entry.evidence || "").slice(0, 300),
       latestRulesVerifiedAt: entry.rulesVerifiedAt || "",
       latestWithVision: Boolean(entry.withVision),
+      latestAuditProfile: entry.auditProfile || "",
+      latestTimeline: Array.isArray(entry.timeline) ? entry.timeline : [],
       latestUpdatedAt: ts,
       auditCount: 1,
       occurrences: [
@@ -201,6 +232,11 @@ export function recordAuditFingerprint(index, entry) {
       if (entry.evidence) existing.latestEvidence = String(entry.evidence).slice(0, 300);
       if (entry.rulesVerifiedAt) existing.latestRulesVerifiedAt = entry.rulesVerifiedAt;
       if (entry.withVision !== undefined) existing.latestWithVision = Boolean(entry.withVision);
+      if (entry.auditProfile !== undefined) existing.latestAuditProfile = entry.auditProfile;
+      if (Array.isArray(entry.timeline)) existing.latestTimeline = entry.timeline;
+      // P1-06 Fix: Automatic re-audits clear stale human provenance and once-release flags.
+      existing.latestHumanDecided = Boolean(entry.humanDecided);
+      existing.latestHasOnceRelease = false;
       existing.latestUpdatedAt = ts;
     }
     if (!Array.isArray(existing.occurrences)) existing.occurrences = [];
@@ -217,7 +253,7 @@ export function recordAuditFingerprint(index, entry) {
   }
 }
 
-export function updateFingerprintDecision(outputDir, sha256, { verdict, rules, evidence, file }) {
+export function updateFingerprintDecision(outputDir, sha256, { verdict, rules, evidence, file, timeline, humanDecided = false, hasOnceRelease = false }) {
   if (!sha256) return;
   const idx = loadFingerprintIndex(outputDir);
   const existing = idx.byHash?.[sha256];
@@ -226,6 +262,11 @@ export function updateFingerprintDecision(outputDir, sha256, { verdict, rules, e
   existing.latestVerdict = verdict || existing.latestVerdict;
   if (Array.isArray(rules)) existing.latestRules = rules;
   if (evidence) existing.latestEvidence = String(evidence).slice(0, 300);
+  if (Array.isArray(timeline)) existing.latestTimeline = timeline;
+  if (humanDecided) existing.latestHumanDecided = true;
+  existing.latestHasOnceRelease =
+    Boolean(hasOnceRelease) ||
+    (Array.isArray(timeline) && timeline.some((f) => f?.whitelisted && f?.whitelistScope === "once"));
   existing.latestUpdatedAt = ts;
   if (!Array.isArray(existing.occurrences)) existing.occurrences = [];
   existing.occurrences.push({

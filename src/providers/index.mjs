@@ -2,22 +2,65 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isLoopbackUrl } from "../config.mjs";
+import { normalizeText } from "../guards.mjs";
+import { mergeRepeatedSegments, normalizeSegments } from "../timeline.mjs";
 
 const REQUEST_TIMEOUT_MS = 90_000;
+const JSON_RETRY_REMINDER = "\n\n【格式纠正】上一次回复未能解析为合法 JSON。请严格只输出一个合法 JSON 对象，不要附加任何解释或 Markdown 代码块。";
 
-function parseJsonLoose(text) {
+/**
+ * Extracts the first balanced JSON object `{...}` while respecting string literals and escapes.
+ * Prevents greedy regex `\{[\s\S]*\}` from spanning across multiple objects or trailing notes.
+ */
+function extractFirstBalancedJson(raw) {
+  let start = -1;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (depth > 0) inStr = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start >= 0) {
+          const candidate = raw.slice(start, i + 1);
+          try {
+            return JSON.parse(candidate);
+          } catch {
+            // Keep scanning for the next balanced object if the first one was non-JSON braces
+            start = -1;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function parseJsonLoose(text) {
   const raw = String(text || "").trim();
   if (!raw) return null;
   try {
     return JSON.parse(raw);
   } catch {
-    const m = raw.match(/\{[\s\S]*\}/);
-    if (!m) return null;
-    try {
-      return JSON.parse(m[0]);
-    } catch {
-      return null;
-    }
+    return extractFirstBalancedJson(raw);
   }
 }
 
@@ -57,31 +100,35 @@ function emitUsage(onUsage, channel, model, rawPrompt, rawCompletion) {
 
 export async function callTextLLM(config, systemPrompt, userPrompt, options = {}) {
   const onUsage = options?.onUsage;
+  const maxAttempts = options?.retryBadJson === false ? 1 : 2;
   if (config.mode === "strict" || config.providers.llm.type === "ollama") {
     assertStrictOfflineOllama(config);
     const base = config.providers.ollama.baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${base}/api/chat`, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: config.providers.ollama.textModel,
-        stream: false,
-        think: false,
-        options: { temperature: 0, num_ctx: 8192, num_predict: 600 },
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-    });
-    if (!res.ok) throw new Error(`Ollama text error ${res.status}`);
-    const data = await res.json();
-    emitUsage(onUsage, "llm", config.providers.ollama.textModel, data?.prompt_eval_count, data?.eval_count);
-    const parsed = parseJsonLoose(data?.message?.content || "");
-    if (!parsed) throw new Error("Ollama text returned non-JSON output");
-    return parsed;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const promptText = attempt === 1 ? userPrompt : `${userPrompt}${JSON_RETRY_REMINDER}`;
+      const res = await fetch(`${base}/api/chat`, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: config.providers.ollama.textModel,
+          stream: false,
+          think: false,
+          options: { temperature: 0, num_ctx: 16384, num_predict: 2000 },
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: promptText },
+          ],
+        }),
+      });
+      if (!res.ok) throw new Error(`Ollama text error ${res.status}`);
+      const data = await res.json();
+      emitUsage(onUsage, "llm", config.providers.ollama.textModel, data?.prompt_eval_count, data?.eval_count);
+      const parsed = parseJsonLoose(data?.message?.content || "");
+      if (parsed) return parsed;
+    }
+    throw new Error("Ollama text returned non-JSON output");
   }
 
   const llm = config.providers.llm;
@@ -90,59 +137,66 @@ export async function callTextLLM(config, systemPrompt, userPrompt, options = {}
     throw new Error(`Missing API key: please set environment variable ${llm.apiKeyEnv || "DEEPSEEK_API_KEY"}`);
   }
   const url = `${llm.baseUrl.replace(/\/$/, "")}/chat/completions`;
-  const res = await fetch(url, {
-    method: "POST",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: llm.model,
-      temperature: 0,
-      max_tokens: 800,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt },
-      ],
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`LLM API 请求失败 (HTTP ${res.status})`);
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const promptText = attempt === 1 ? userPrompt : `${userPrompt}${JSON_RETRY_REMINDER}`;
+    const res = await fetch(url, {
+      method: "POST",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: llm.model,
+        temperature: 0,
+        max_tokens: 2000,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: promptText },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`LLM API 请求失败 (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    emitUsage(onUsage, "llm", llm.model, data?.usage?.prompt_tokens, data?.usage?.completion_tokens);
+    const parsed = parseJsonLoose(data?.choices?.[0]?.message?.content || "");
+    if (parsed) return parsed;
   }
-  const data = await res.json();
-  emitUsage(onUsage, "llm", llm.model, data?.usage?.prompt_tokens, data?.usage?.completion_tokens);
-  const parsed = parseJsonLoose(data?.choices?.[0]?.message?.content || "");
-  if (!parsed) throw new Error("LLM API returned non-JSON output");
-  return parsed;
+  throw new Error("LLM API returned non-JSON output");
 }
 
 export async function callVisionModel(config, prompt, framePaths, options = {}) {
   const onUsage = options?.onUsage;
+  const maxAttempts = options?.retryBadJson === false ? 1 : 2;
   if (!framePaths || framePaths.length === 0) return null;
   const b64List = framePaths.map((p) => fs.readFileSync(p).toString("base64"));
 
   if (config.mode === "strict" || config.providers.vision.type === "ollama") {
     assertStrictOfflineOllama(config);
     const base = config.providers.ollama.baseUrl.replace(/\/$/, "");
-    const res = await fetch(`${base}/api/chat`, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS * 2),
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: config.providers.ollama.visionModel,
-        stream: false,
-        options: { temperature: 0, num_ctx: 16384, num_predict: 2048 },
-        messages: [{ role: "user", content: prompt, images: b64List }],
-      }),
-    });
-    if (!res.ok) throw new Error(`Ollama vision error ${res.status}`);
-    const data = await res.json();
-    emitUsage(onUsage, "vision", config.providers.ollama.visionModel, data?.prompt_eval_count, data?.eval_count);
-    const parsed = parseJsonLoose(data?.message?.content || "");
-    if (!parsed) throw new Error("Ollama vision returned non-JSON output");
-    return parsed;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const promptText = attempt === 1 ? prompt : `${prompt}${JSON_RETRY_REMINDER}`;
+      const res = await fetch(`${base}/api/chat`, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS * 2),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: config.providers.ollama.visionModel,
+          stream: false,
+          options: { temperature: 0, num_ctx: 16384, num_predict: 2048 },
+          messages: [{ role: "user", content: promptText, images: b64List }],
+        }),
+      });
+      if (!res.ok) throw new Error(`Ollama vision error ${res.status}`);
+      const data = await res.json();
+      emitUsage(onUsage, "vision", config.providers.ollama.visionModel, data?.prompt_eval_count, data?.eval_count);
+      const parsed = parseJsonLoose(data?.message?.content || "");
+      if (parsed) return parsed;
+    }
+    throw new Error("Ollama vision returned non-JSON output");
   }
 
   const vis = config.providers.vision;
@@ -151,36 +205,39 @@ export async function callVisionModel(config, prompt, framePaths, options = {}) 
     throw new Error(`Missing Vision API key: please set ${vis.apiKeyEnv || "DASHSCOPE_API_KEY"}`);
   }
   const url = `${vis.baseUrl.replace(/\/$/, "")}/chat/completions`;
-  const contentParts = [{ type: "text", text: prompt }];
-  for (const b64 of b64List) {
-    contentParts.push({
-      type: "image_url",
-      image_url: { url: `data:image/jpeg;base64,${b64}` },
-    });
-  }
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const promptText = attempt === 1 ? prompt : `${prompt}${JSON_RETRY_REMINDER}`;
+    const contentParts = [{ type: "text", text: promptText }];
+    for (const b64 of b64List) {
+      contentParts.push({
+        type: "image_url",
+        image_url: { url: `data:image/jpeg;base64,${b64}` },
+      });
+    }
 
-  const res = await fetch(url, {
-    method: "POST",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS * 2),
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: vis.model,
-      temperature: 0,
-      max_tokens: 1200,
-      messages: [{ role: "user", content: contentParts }],
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`Vision API 请求失败 (HTTP ${res.status})`);
+    const res = await fetch(url, {
+      method: "POST",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS * 2),
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: vis.model,
+        temperature: 0,
+        max_tokens: 2048,
+        messages: [{ role: "user", content: contentParts }],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`Vision API 请求失败 (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    emitUsage(onUsage, "vision", vis.model, data?.usage?.prompt_tokens, data?.usage?.completion_tokens);
+    const parsed = parseJsonLoose(data?.choices?.[0]?.message?.content || "");
+    if (parsed) return parsed;
   }
-  const data = await res.json();
-  emitUsage(onUsage, "vision", vis.model, data?.usage?.prompt_tokens, data?.usage?.completion_tokens);
-  const parsed = parseJsonLoose(data?.choices?.[0]?.message?.content || "");
-  if (!parsed) throw new Error("Vision API returned non-JSON output");
-  return parsed;
+  throw new Error("Vision API returned non-JSON output");
 }
 
 export function hasLocalWhisper(asrCfg) {
@@ -218,17 +275,17 @@ export async function transcribeAudio(config, wavPath) {
     try {
       const raw = execFileSync(
         asr.whisperBin || "whisper-cli",
-        ["-m", asr.whisperModelPath, "-f", wavPath, "-l", asr.language || "zh", "-nt", "-np"],
+        ["-m", asr.whisperModelPath, "-f", wavPath, "-l", asr.language || "zh", "-np"],
         { encoding: "utf8", timeout: 120000 }
       );
       // P1 Fix: Only drop known engine artifacts (NEVER drop real speech like "点赞"!)
-      const lines = raw
-        .split(/\r?\n/)
-        .map((s) => s.replace(/^\[[\d:.,\s\->]+\]\s*/, "").replace(/\s+/g, " ").trim())
-        .filter((s) => s && !/^\[BLANK_AUDIO\]$/i.test(s) && !/^\[Music\]$/i.test(s) && !/^字幕由.*提供$/.test(s));
-      const fullText = [...new Set(lines)].join("\n");
-      const truncated = fullText.length > 3000;
-      return { status: "ok", text: fullText.slice(0, 3000), truncated, engine: "whisper-cli", error: "" };
+      const segments = mergeRepeatedSegments(
+        normalizeSegments(raw).filter(
+          (seg) =>
+            !/^\[BLANK_AUDIO\]$/i.test(seg.text) && !/^\[Music\]$/i.test(seg.text) && !/^字幕由.*提供$/.test(seg.text)
+        )
+      );
+      return { status: "ok", text: segments.map((seg) => seg.text).join("\n"), segments, engine: "whisper-cli", error: "" };
     } catch (e) {
       return { status: "failed", text: "", engine: "whisper-cli-error", error: String(e.message || e).slice(0, 120) };
     }
@@ -263,6 +320,7 @@ export async function transcribeAudio(config, wavPath) {
     form.append("file", new Blob([audioBuf], { type: "audio/wav" }), path.basename(wavPath));
     form.append("model", asr.apiModel || "FunAudioLLM/SenseVoiceSmall");
     if (asr.language) form.append("language", asr.language);
+    if (asr.responseFormat) form.append("response_format", asr.responseFormat);
 
     const url = `${asr.apiBaseUrl.replace(/\/$/, "")}/audio/transcriptions`;
     const res = await fetch(url, {
@@ -276,8 +334,12 @@ export async function transcribeAudio(config, wavPath) {
     }
     const data = await res.json();
     const fullText = String(data?.text || "").trim();
-    const truncated = fullText.length > 3000;
-    return { status: "ok", text: fullText.slice(0, 3000), truncated, engine: "cloud-asr", error: "" };
+    // P1-05 Fix: Only prefer timed segments when they cover 100% of fullText (never silently drop trailing words).
+    const rawSegs = Array.isArray(data?.segments) ? mergeRepeatedSegments(normalizeSegments(data.segments)) : [];
+    const segNorm = normalizeText(rawSegs.map((s) => s.text).join(""));
+    const fullNorm = normalizeText(fullText);
+    const segments = rawSegs.length > 0 && (!fullNorm || segNorm === fullNorm) ? rawSegs : [];
+    return { status: "ok", text: fullText, segments, engine: "cloud-asr", error: "" };
   } catch (e) {
     return { status: "failed", text: "", engine: "api-error", error: String(e.message || e).slice(0, 120) };
   }

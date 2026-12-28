@@ -29,7 +29,7 @@ This tool and its built-in ruleset are compiled from public laws, regulations, a
 
 ## Quick Start
 ```bash
-git clone https://github.com/Gaoqian-lab/video-compliance-skill.git
+git clone https://github.com/baozi-skills/video-compliance-skill.git
 cd video-compliance-skill
 node src/cli.mjs init --mode lite
 node src/cli.mjs doctor
@@ -38,6 +38,6 @@ node src/cli.mjs review --output "./output"
 ```
 
 ## Attribution, Free Enterprise Authorization & Consulting
-- **MIT Licensed**: Original author `Gaoqian-lab`. Please preserve the MIT copyright/permission notice and credit the repository when citing or wrapping (see [NOTICE](./NOTICE)).
+- **MIT Licensed**: Original author `baozi-skills`. Please preserve the MIT copyright/permission notice and credit the repository when citing or wrapping (see [NOTICE](./NOTICE)).
 - **Free Official Enterprise Registration**: Organizations packaging or integrating this skill are welcome to register for free via [COMMERCIAL-AUTH.md](./COMMERCIAL-AUTH.md) to receive an official ID (`VCG-AUTH-YYYY-NNN`) and periodic rule updates.
 - **Paid Enterprise Consulting**: Need NAS scheduled scanning, multi-store workflows, or private team deployment? Open an inquiry or contact the author directly.

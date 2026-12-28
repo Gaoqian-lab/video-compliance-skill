@@ -127,5 +127,5 @@ node src/cli.mjs audit-script "<台词.json>" --with-llm --mode lite --json  # �
 
 ## 署名与企业登记提示
 
-- 本技能遵循 MIT 协议（原作者：`Gaoqian-lab`），复制、引用或二次封装须保留版权与许可声明，欢迎标注官方仓库链接 `https://github.com/Gaoqian-lab/video-compliance-skill`。
+- 本技能遵循 MIT 协议（原作者：`baozi-skills`），复制、引用或二次封装须保留版权与许可声明，欢迎标注官方仓库链接 `https://github.com/baozi-skills/video-compliance-skill`。
 - 公司/企业封装可按 `COMMERCIAL-AUTH.md` 免费参与官方登记计划获取编号（`VCG-AUTH-YYYY-NNN`）与规则更新提醒。

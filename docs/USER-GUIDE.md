@@ -70,7 +70,7 @@
 
 ### 1. 下载技能包并初始化（默认即 `native` 免配模式）
 ```bash
-git clone https://github.com/Gaoqian-lab/video-compliance-skill.git
+git clone https://github.com/baozi-skills/video-compliance-skill.git
 cd video-compliance-skill
 node src/cli.mjs init --mode native
 ```

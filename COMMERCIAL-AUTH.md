@@ -8,7 +8,7 @@
 
 依据 MIT 协议，任何复制、引用或二次封装均须保留原版权声明与许可声明。欢迎在 README、产品关于页、技能说明或文档底部按以下格式标注原作者与官方仓库：
 
-> Powered by **Video Compliance Guard** · 原作者：`Gaoqian-lab` · 官方仓库：`https://github.com/Gaoqian-lab/video-compliance-skill`
+> Powered by **Video Compliance Guard** · 原作者：`baozi-skills` · 官方仓库：`https://github.com/baozi-skills/video-compliance-skill`
 
 ---
 

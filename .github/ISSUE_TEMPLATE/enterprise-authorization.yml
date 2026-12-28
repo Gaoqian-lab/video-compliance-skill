@@ -29,7 +29,7 @@ body:
     id: attribution
     attributes:
       label: MIT 版权声明与署名展示位置
-      description: 请说明您保留 MIT 版权声明及标注原作者（Gaoqian-lab）的位置
+      description: 请说明您保留 MIT 版权声明及标注原作者（baozi-skills）的位置
       placeholder: 例如：在内部工作台页脚与文档中保留 MIT 声明并标注原作者及官方仓库链接
     validations:
       required: true

@@ -47,7 +47,7 @@
 ### 6. 快速安装与常用命令
 
 ```bash
-git clone https://github.com/Gaoqian-lab/video-compliance-skill.git
+git clone https://github.com/baozi-skills/video-compliance-skill.git
 cd video-compliance-skill
 node src/cli.mjs init --mode native
 node src/cli.mjs doctor
@@ -142,7 +142,7 @@ const report = await auditScript(
 
 ## 🏷️ 署名规范、企业免费官方登记与定制咨询
 
-- **开源协议**：本项目核心引擎、规则库与交互审片台均采用标准 **MIT 协议** 开源，原作者：`Gaoqian-lab`。
+- **开源协议**：本项目核心引擎、规则库与交互审片台均采用标准 **MIT 协议** 开源，原作者：`baozi-skills`。
 - **署名规范**：依据 MIT 协议，凡复制、引用或二次封装本项目脚本或技能包，须保留版权与许可声明，欢迎标注原作者署名与本仓库链接（详见 [NOTICE](./NOTICE)）。
 - **企业 / 团队免费官方登记认证**：公司、MCN、代运营团队如需将本工具封装进内部系统或产品，欢迎参与**免费官方登记计划**，1 分钟获取官方登记编号（`VCG-AUTH-YYYY-NNN`）与规则更新提醒：详见 [COMMERCIAL-AUTH.md](./COMMERCIAL-AUTH.md)。
 - **💼 企业 / 团队定制部署咨询（收费服务）**：如需 **企业 NAS 24 小时定时自动巡检、多店铺协同工作流、飞书/钉钉群自动告警、私有化部署与团队培训**，欢迎通过 GitHub Issue 或联系作者咨询报价。
